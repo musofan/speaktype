@@ -19,6 +19,8 @@ Subcommands:
 """
 __version__ = "1.0.0"
 
+import ctypes
+
 import argparse
 import array
 import base64
@@ -45,7 +47,10 @@ DATA_DIR = os.environ.get("XDG_DATA_HOME", _home(".local", "share"))
 CONFIG_FILE = os.path.join(CONFIG_DIR, APP, "settings.json")
 HIST_DIR = os.path.join(DATA_DIR, APP)
 HIST_FILE = os.path.join(HIST_DIR, "history.tsv")
+DELETED_FILE = os.path.join(HIST_DIR, "deleted.tsv")   # tombstones, so sync won't resurrect
+SYNC_STATE = os.path.join(HIST_DIR, "sync.json")
 LAST_FILE = os.path.join(HIST_DIR, "last.txt")
+CRED_FILE = os.path.join(CONFIG_DIR, APP, "github.json")  # 0600, token lives here
 
 RUN_DIR = "/tmp"
 STATE_FILE = os.path.join(RUN_DIR, f"{APP}-rec.state")
@@ -112,6 +117,12 @@ DEFAULT_CONFIG = {
         "activate_target": True,           # re-focus the window that had focus at record start
     },
     "noise_guard": True,
+    "sync": {                              # GitHub gist as the cloud store
+        "enabled": False,
+        "auto": True,
+        "proxy": "",                       # e.g. http://127.0.0.1:7897 when GitHub is blocked
+        "gist_id": "",
+    },
 }
 
 _LEGACY_VOCOTYPE = os.path.join(CONFIG_DIR, "vocotype", "config.json")
@@ -207,6 +218,8 @@ _STR = {
     "st_empty":      {"zh": "未识别到语音", "en": "No speech recognized"},
     "st_empty_sub":  {"zh": "这次没有粘贴，请再说一次", "en": "Nothing pasted — try again"},
     "st_error":      {"zh": "识别失败", "en": "Recognition failed"},
+    "st_error_sub":  {"zh": "文字没生成，按 F9 重试；详情见 /tmp/speaktype-record.log",
+                      "en": "Nothing generated — press F9 again; see /tmp/speaktype-record.log"},
     # viewer
     "v_title":       {"zh": "语音识别历史", "en": "Voice input history"},
     "v_hint":        {"zh": "双击或回车复制    Delete 删除    Esc 关闭", "en": "Double-click/Enter copy   Delete removes   Esc closes"},
@@ -239,6 +252,27 @@ _STR = {
     "s_llm_key":     {"zh": "API Key（留空=用环境变量 SPEAKTYPE_API_KEY）", "en": "API key (blank = env SPEAKTYPE_API_KEY)"},
     "s_llm_note":    {"zh": "key 只存本机 settings.json，绝不随仓库发布", "en": "Key stays in local settings.json, never committed"},
     "s_test":        {"zh": "测试 LLM 连通", "en": "Test LLM connection"},
+    "s_llm_on":      {"zh": "已启用", "en": "On"},
+    "s_llm_off":     {"zh": "已停用", "en": "Off"},
+    "s_key_set":     {"zh": "已配置（留空保持不变）", "en": "Configured (blank = keep)"},
+    "s_hk_capture":  {"zh": "录制", "en": "Record"},
+    "s_hk_capturing": {"zh": "请按下组合键…（Esc 取消）", "en": "Press the combo… (Esc cancels)"},
+    "s_hk_weak":     {"zh": "提示：没有修饰键的按键可能被系统忽略", "en": "Note: a key without modifiers may be ignored"},
+    # sync
+    "s_sync":        {"zh": "账号与同步（GitHub）", "en": "Account & sync (GitHub)"},
+    "s_sync_off":    {"zh": "未登录", "en": "Not signed in"},
+    "s_sync_on":     {"zh": "已登录：@{login}", "en": "Signed in: @{login}"},
+    "s_sync_gh":     {"zh": "用本机 gh 登录", "en": "Use local gh login"},
+    "s_sync_login":  {"zh": "登录", "en": "Sign in"},
+    "s_sync_logout": {"zh": "退出登录", "en": "Sign out"},
+    "s_sync_now":    {"zh": "立即同步", "en": "Sync now"},
+    "s_sync_enable": {"zh": "启用云同步", "en": "Cloud sync"},
+    "s_sync_auto":   {"zh": "每次听写后自动同步", "en": "Auto-sync after each dictation"},
+    "s_sync_token":  {"zh": "GitHub Token（只需 gist 权限）", "en": "GitHub token (gist scope)"},
+    "s_sync_note":   {"zh": "历史只存在你自己的私有 Gist，不经过任何第三方服务器；Token 存在本机 0600 文件，不会写进仓库",
+                      "en": "History lives in your own private gist — no third-party server. The token stays in a 0600 file on this machine."},
+    "s_sync_signup": {"zh": "还没有 GitHub 账号？去注册", "en": "No GitHub account? Sign up"},
+    "s_sync_none":   {"zh": "未配置（登录后自动创建私有 Gist）", "en": "Not configured (a private gist is created on sign-in)"},
     "s_save":        {"zh": "保存", "en": "Save"},
     "s_cancel":      {"zh": "取消", "en": "Cancel"},
     "s_saved":       {"zh": "已保存。快捷键需点「应用快捷键」生效。", "en": "Saved. Click 'Apply hotkeys' to register shortcuts."},
@@ -364,7 +398,7 @@ def llm_polish_one(cfg, text):
         _chat_url(cfg), data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "Authorization": "Bearer " + _llm_key(cfg)})
-    r = json.loads(urllib.request.urlopen(req, timeout=60).read())
+    r = json.loads(urllib.request.urlopen(req, timeout=cfg["llm"].get("timeout", 20)).read())
     return r["choices"][0]["message"].get("content", "").strip()
 
 
@@ -593,6 +627,262 @@ def history_rewrite(entries):
 
 
 # ----------------------------------------------------------------------------
+# GitHub sync — a private gist as the cloud store (no server, no account to run)
+# ----------------------------------------------------------------------------
+GIST_FILE = "speaktype-history.json"
+GIST_DESC = "SpeakType voice history (private)"
+
+
+def sync_cfg():
+    cfg = load_config()
+    s = cfg.get("sync") or {}
+    return {
+        "enabled": bool(s.get("enabled", False)),
+        "auto": bool(s.get("auto", True)),
+        "proxy": s.get("proxy", "") or "",
+        "gist_id": s.get("gist_id", "") or "",
+    }
+
+
+def creds_load():
+    """Token + login from ~/.config/speaktype/github.json (mode 0600)."""
+    try:
+        with open(CRED_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if d.get("token") else {}
+    except Exception:
+        return {}
+
+
+def creds_save(token, login="", gist_id=None):
+    d = creds_load()
+    d["token"] = token
+    if login:
+        d["login"] = login
+    if gist_id is not None:
+        d["gist_id"] = gist_id
+    os.makedirs(os.path.dirname(CRED_FILE), exist_ok=True)
+    fd = os.open(CRED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    try:
+        os.chmod(CRED_FILE, 0o600)
+    except Exception:
+        pass
+    return d
+
+
+def creds_clear():
+    try:
+        os.remove(CRED_FILE)
+    except Exception:
+        pass
+
+
+def gh_token_from_cli():
+    """Reuse an existing `gh auth login` instead of asking for a new token."""
+    try:
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+        t = r.stdout.strip()
+        return t if r.returncode == 0 and len(t) > 20 else ""
+    except Exception:
+        return ""
+
+
+def _gh(method, path, token, payload=None, timeout=30, tries=3):
+    """GitHub REST call with retries — mobile/CN links drop long reads often."""
+    import urllib.request
+    import urllib.error
+    import http.client
+    proxy = sync_cfg().get("proxy") if path.startswith("http") else ""
+    url = path if path.startswith("http") else "https://api.github.com" + path
+    data = json.dumps(payload).encode() if payload is not None else None
+    opener = urllib.request.build_opener()
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    last = None
+    for attempt in range(tries):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "token " + token)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("User-Agent", "speaktype/" + __version__)
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:200]
+            if 500 <= e.code < 600 and attempt + 1 < tries:
+                last = RuntimeError(f"HTTP {e.code}")
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"HTTP {e.code}: {body}") from None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+            last = e
+            if attempt + 1 < tries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"{type(e).__name__}: {e}") from None
+    raise RuntimeError(f"{type(last).__name__}: {last}")
+
+
+def history_deleted():
+    out = set()
+    try:
+        for line in open(DELETED_FILE, encoding="utf-8"):
+            ts = line.strip()
+            if ts:
+                out.add(ts)
+    except Exception:
+        pass
+    return out
+
+
+def history_tombstone(ts):
+    try:
+        os.makedirs(HIST_DIR, exist_ok=True)
+        with open(DELETED_FILE, "a", encoding="utf-8") as f:
+            f.write(ts + "\n")
+    except Exception as e:
+        _log(f"tombstone failed: {e}")
+
+
+def sync_payload_local():
+    return {
+        "app": APP,
+        "version": 1,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "entries": [[ts, text] for ts, text in history_entries(limit=100000)],
+        "deleted": sorted(history_deleted()),
+    }
+
+
+def sync_merge(a, b):
+    """Union of entries minus tombstones from either side. Append-only data +
+    tombstones makes this conflict-free (same result regardless of order)."""
+    deleted = set(a.get("deleted") or []) | set(b.get("deleted") or [])
+    seen, merged = {}, []
+    for payload in (a, b):
+        for item in payload.get("entries") or []:
+            try:
+                ts, text = item[0], item[1]
+            except Exception:
+                continue
+            if ts in deleted or not str(text).strip():
+                continue
+            seen[(ts, text)] = True
+    for (ts, text) in seen:
+        merged.append([ts, text])
+    merged.sort(key=lambda e: (e[0], e[1]))
+    return {"app": APP, "version": 1,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "entries": merged, "deleted": sorted(deleted)}
+
+
+def gist_fetch(token, gist_id):
+    try:
+        g = _gh("GET", f"/gists/{gist_id}", token)
+    except RuntimeError as e:
+        if "404" in str(e):
+            return None, ""
+        raise
+    files = g.get("files") or {}
+    f = files.get(GIST_FILE) or (list(files.values())[0] if files else {})
+    content = f.get("content") or ""
+    if f.get("truncated") and f.get("raw_url"):
+        import urllib.request
+        with urllib.request.urlopen(f["raw_url"], timeout=30) as r:
+            content = r.read().decode()
+    try:
+        return (json.loads(content) if content.strip() else {}), g.get("description", "")
+    except Exception:
+        return {}, g.get("description", "")
+
+
+def gist_push(token, gist_id, payload):
+    body = {"description": GIST_DESC,
+            "files": {GIST_FILE: {"content": json.dumps(payload, ensure_ascii=False)}}}
+    if gist_id:
+        try:
+            return _gh("PATCH", f"/gists/{gist_id}", token, body).get("id") or gist_id
+        except RuntimeError as e:
+            if "404" not in str(e):
+                raise
+    g = _gh("POST", "/gists", token, dict(body, public=False))
+    return g.get("id", "")
+
+
+def sync_now(cfg=None, quiet=False):
+    """Pull the gist, merge, write local history, push back. Never loses data."""
+    cred = creds_load()
+    if not cred.get("token"):
+        if not quiet:
+            print("not logged in — run: speaktype.py login")
+        return 1, "not logged in"
+    token = cred["token"]
+    st = sync_cfg()
+    gid = cred.get("gist_id") or st["gist_id"]
+    try:
+        remote, _desc = gist_fetch(token, gid) if gid else ({}, "")
+        local = sync_payload_local()
+        before = len(local["entries"])
+        merged = sync_merge(local, remote)
+        # write merged history locally (this is also how a fresh machine fills up)
+        history_rewrite([(ts, text) for ts, text in merged["entries"]])
+        try:
+            os.makedirs(HIST_DIR, exist_ok=True)
+            with open(DELETED_FILE, "w", encoding="utf-8") as f:
+                for ts in merged["deleted"]:
+                    f.write(ts + "\n")
+        except Exception:
+            pass
+        new_id = gist_push(token, gid, merged)
+        if new_id and new_id != gid:
+            creds_save(token, cred.get("login", ""), new_id)
+            _save_sync_gist(new_id)
+        added = len(merged["entries"]) - before
+        msg = (f"已同步 {len(merged['entries'])} 条" + (f"（多出 {added} 条）" if added > 0 else ""))
+        if not quiet:
+            print(msg)
+        _log(f"sync ok: {len(merged['entries'])} entries, +{added}")
+        return 0, msg
+    except Exception as e:
+        _log(f"sync failed: {type(e).__name__}: {e}")
+        if not quiet:
+            print(f"sync failed: {type(e).__name__}: {e}")
+        return 1, f"{type(e).__name__}: {e}"
+
+
+def _save_sync_gist(gist_id):
+    cfg = load_config()
+    cfg.setdefault("sync", {})["gist_id"] = gist_id
+    save_config(cfg)
+
+
+def sync_auto_trigger():
+    """Fire-and-forget push after a dictation; throttled, never blocks pasting."""
+    st = sync_cfg()
+    if not (st["enabled"] and st["auto"]) or not creds_load().get("token"):
+        return
+    stamp = os.path.join(RUN_DIR, f"{APP}-sync.last")
+    try:
+        now = time.time()
+        if os.path.exists(stamp) and now - os.path.getmtime(stamp) < 15:
+            return
+        open(stamp, "w").write(str(int(now)))
+    except Exception:
+        pass
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "sync", "--quiet"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
 # progress protocol (read by the overlay)
 # ----------------------------------------------------------------------------
 def progress_write(stage, done=None, total=None):
@@ -778,6 +1068,8 @@ def run_overlay(cfg):
             return True
         return False
 
+    stall = [0]
+
     def tick():
         if not root.winfo_exists():
             return
@@ -790,6 +1082,15 @@ def run_overlay(cfg):
             else:
                 if paint_stopped():
                     root.after(3000, root.destroy)
+                    return
+                # Watchdog: if the worker died before writing a result, do not
+                # sit on "transcribing" forever — say so and close.
+                stall[0] += 1
+                if stall[0] >= 600:      # ~120 s at 200 ms
+                    title.config(text=T("st_error"), fg=COL_RED)
+                    sub.config(text=T("st_error_sub"))
+                    result.pack()
+                    root.after(4000, root.destroy)
                     return
         except Exception:
             pass
@@ -814,12 +1115,24 @@ def _gtk():
     return Gtk, Gdk, Pango, GLib
 
 
-def _apply_css(provider_css):
+_CSS_PROV = None
+
+
+def _apply_css(provider_css, reset=True):
+    """Load (or re-load) the app stylesheet. Re-loading replaces the previous
+    rules, so a font-size change restyles every open widget immediately."""
     Gtk, Gdk, _, _ = _gtk()
-    prov = Gtk.CssProvider()
-    prov.load_from_data(provider_css.encode())
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    global _CSS_PROV
+    if _CSS_PROV is None:
+        _CSS_PROV = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), _CSS_PROV, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _CSS_PROV.load_from_data(provider_css.encode())
+    if reset:
+        try:
+            Gtk.StyleContext.reset_widgets(Gdk.Screen.get_default())
+        except Exception:
+            pass
 
 
 def _force_panel(win):
@@ -867,6 +1180,75 @@ def viewer_css(cfg):
     """
 
 
+_HIST_RELOAD = []
+
+
+def reload_history_views():
+    """Re-render every open history list (after a sync rewrote the file)."""
+    for f in list(_HIST_RELOAD):
+        try:
+            f()
+        except Exception as e:
+            _log(f"history reload failed: {e}")
+
+
+def _x_display():
+    """Cached Xlib connection used to force input focus (see _x_focus)."""
+    global _XDISP, _XLIB
+    if _XLIB is None:
+        import ctypes
+        import ctypes.util
+        name = ctypes.util.find_library("X11") or "libX11.so.6"
+        lib = ctypes.CDLL(name)
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                       ctypes.c_int, ctypes.c_ulong]
+        lib.XGetInputFocus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+                                       ctypes.POINTER(ctypes.c_int)]
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        _XLIB = lib
+        _XDISP = lib.XOpenDisplay(None)
+    return _XLIB, _XDISP
+
+
+_XLIB = None
+_XDISP = None
+
+
+def _x_focus(gw, verify=False):
+    """Give an override-redirect window real X keyboard focus.
+
+    The WM never focuses such windows, so GtkEntry and our key-capture would
+    stay dead. XSetInputFocus on the GDK window's XID is the only reliable way.
+    """
+    try:
+        lib, dpy = _x_display()
+        if not dpy:
+            return False
+        xid = gw.get_xid()
+        lib.XSetInputFocus(dpy, ctypes.c_ulong(xid), 1, 0)  # RevertToPointerRoot
+        lib.XFlush(dpy)
+        if verify:
+            cur = ctypes.c_ulong(0)
+            rev = ctypes.c_int(0)
+            lib.XGetInputFocus(dpy, ctypes.byref(cur), ctypes.byref(rev))
+            return cur.value == xid
+        return True
+    except Exception as e:
+        _log(f"x_focus failed: {type(e).__name__}: {e}")
+        return False
+
+
+def _pump_gui():
+    """Let pending GTK events (FocusIn) run without re-entering main loop."""
+    Gtk = _gtk()[0]
+    for _ in range(3):
+        if not Gtk.events_pending():
+            break
+        Gtk.main_iteration_do(False)
+
+
 def build_history_page(cfg, win, nb):
     """History tab of the main window: list + preview + copy/delete."""
     Gtk, Gdk, Pango, GLib = _gtk()
@@ -907,7 +1289,8 @@ def build_history_page(cfg, win, nb):
     entries = history_entries()
     rows = []
 
-    def reload_rows():
+    def reload_rows(reselect=0):
+        entries[:] = history_entries()   # re-read: sync / another window may have changed it
         for r in rows:
             lst.remove(r)
         rows.clear()
@@ -920,6 +1303,8 @@ def build_history_page(cfg, win, nb):
             lbl.set_xalign(0); lbl.set_ellipsize(Pango.EllipsizeMode.END)
             row.add(lbl); row.idx = i; lst.add(row); rows.append(row)
         win.show_all()
+        if entries:
+            lst.select_row(rows[min(reselect, len(rows) - 1)])
 
     def sel_idx():
         r = lst.get_selected_row()
@@ -944,6 +1329,7 @@ def build_history_page(cfg, win, nb):
         ts, _t = entries[i]
         del entries[i]
         history_rewrite(entries)
+        history_tombstone(ts)      # so a later sync won't bring it back
         reload_rows(); view.get_buffer().set_text("")
         status.set_text(T("v_deleted", ts=ts, n=len(entries)))
         if rows and entries:
@@ -967,6 +1353,7 @@ def build_history_page(cfg, win, nb):
     lst.connect("row-activated", on_copy)
     lst.connect("key-press-event", on_list_key)
     delbtn.connect("clicked", on_del)
+    _HIST_RELOAD.append(reload_rows)
     reload_rows()
     if rows and entries:
         lst.select_row(rows[0])
@@ -1001,10 +1388,36 @@ def settings_css(cfg):
     .sect {{ font-size: {f(13)}pt; font-weight: bold; color: #0a5fd8; }}
     label {{ font-size: {f(11)}pt; color: #111111; }}
     entry {{ font-size: {f(11)}pt; }}
-    button {{ font-size: {f(11)}pt; }}
+    button {{ font-size: {f(11)}pt; padding: 5px 12px; }}
+    button.rec {{ padding: 3px 10px; font-size: {f(10)}pt; }}
     .hint {{ font-size: {f(9)}pt; color: #888888; }}
     .ok {{ font-size: {f(10)}pt; color: #0a7d32; }}
     .bad {{ font-size: {f(10)}pt; color: #c0392b; }}
+    .acct {{ font-size: {f(11)}pt; font-weight: bold; color: #111111; }}
+    .sock {{ font-family: monospace; font-size: {f(10)}pt; color: #555555; }}
+    label.dim {{ font-size: {f(10)}pt; color: #8e8e93; }}
+    button.sw {{ background: transparent; background-image: none; border: none;
+                 padding: 0; margin: 0; min-width: 0; min-height: 0; box-shadow: none; }}
+    button.sw:hover {{ background: transparent; }}
+    box.sw-track {{ border-radius: 13px; }}
+    box.sw-off {{ background: #e5e5ea; }}
+    box.sw-on {{ background: #34c759; }}
+    box.sw-knob {{ background: #ffffff; border-radius: 10px;
+                   box-shadow: 0 1px 2px rgba(0,0,0,0.22); margin: 3px; }}
+    /* iOS-style pill toggle: no theme surprises across Adwaita variants */
+    button.pill {{ border: none; border-radius: 14px; padding: 5px 18px;
+                   font-size: {f(11)}pt; font-weight: bold; }}
+    button.pill-on {{ background: #34c759; color: #ffffff; }}
+    button.pill-on:hover {{ background: #2fb350; }}
+    button.pill-off {{ background: #e5e5ea; color: #555555; }}
+    button.pill-off:hover {{ background: #d8d8de; }}
+    /* font-size slider */
+    scale trough {{ min-height: 6px; border-radius: 3px; background: #e2e2e7; }}
+    scale highlight {{ background: #0a5fd8; border-radius: 3px; }}
+    scale slider {{ min-width: 18px; min-height: 18px; border-radius: 9px;
+                    background: #ffffff; border: 1px solid #b9b9c0; }}
+    .pct {{ font-size: {f(12)}pt; font-weight: bold; color: #0a5fd8; }}
+    separator {{ background: #ececf0; }}
     """
 
 
@@ -1026,98 +1439,385 @@ def accel_from_event(ev):
     return "".join(parts) + name
 
 
+def sw_toggle(active=True, on_change=None, width=46, height=26):
+    """Compact iOS-style switch built from themed boxes (no cairo needed).
+
+    Native Gtk.Switch inherits Adwaita's metrics, which is what made the old
+    control a full-width green bar; drawing it ourselves from a rounded track
+    plus a white knob keeps the look identical on every GTK theme.
+    """
+    Gtk, Gdk, _, _ = _gtk()
+    btn = Gtk.ToggleButton()
+    btn.set_relief(Gtk.ReliefStyle.NONE)
+    btn.set_active(bool(active))
+    btn.set_size_request(width, height)
+    btn.get_style_context().add_class("sw")
+
+    track = Gtk.Box()
+    track.set_size_request(width, height)
+    track.get_style_context().add_class("sw-track")
+    knob = Gtk.Box()
+    knob_size = height - 6
+    knob.set_size_request(knob_size, knob_size)
+    knob.set_halign(Gtk.Align.START)
+    knob.set_valign(Gtk.Align.CENTER)
+    knob.get_style_context().add_class("sw-knob")
+    track.pack_start(knob, False, False, 0)
+    btn.add(track)
+
+    def paint():
+        on = btn.get_active()
+        tc = track.get_style_context()
+        tc.remove_class("sw-on")
+        tc.remove_class("sw-off")
+        tc.add_class("sw-on" if on else "sw-off")
+        knob.set_halign(Gtk.Align.END if on else Gtk.Align.START)
+        return False
+
+    def on_toggled(_b):
+        paint()
+        if on_change:
+            on_change(btn.get_active())
+
+    btn.connect("toggled", on_toggled)
+    btn.get_active = btn.get_active          # keep GTK's getter
+    btn.set_active = btn.set_active
+    paint()
+    return btn
+
+
+def sw_row(active, label, on_change=None, label_cls=None):
+    """Switch + status text, left aligned inside its grid cell."""
+    Gtk, _, _, _ = _gtk()
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    lbl = Gtk.Label(label=label)
+    lbl.set_xalign(0)
+    if label_cls:
+        lbl.get_style_context().add_class(label_cls)
+    sw = sw_toggle(active, on_change)
+    box.pack_start(sw, False, False, 0)
+    box.pack_start(lbl, False, False, 0)
+    box.switch = sw
+    box.label = lbl
+    return box
+
+
 def build_settings_page(cfg, win, nb):
-    """Settings tab of the main window: font size, language, hotkeys, BYOK LLM."""
+    """Settings tab: font size (live), language, hotkeys (press-to-record),
+    GitHub account + history sync, BYOK LLM, ASR socket."""
     Gtk, Gdk, Pango, GLib = _gtk()
     T = lambda k, **kw: tr(cfg, k, **kw)
     page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
     scroll = Gtk.ScrolledWindow()
     page.pack_start(scroll, True, True, 0)
-    grid = Gtk.Grid(column_spacing=14, row_spacing=12, margin=20)
+    grid = Gtk.Grid(column_spacing=14, row_spacing=10, margin=22)
     scroll.add(grid)
     r = [0]
 
-    def sect(text):
-        lbl = Gtk.Label(label=text); lbl.set_xalign(0)
+    def sect(text, top=16):
+        lbl = Gtk.Label(label=text)
+        lbl.set_xalign(0)
         lbl.get_style_context().add_class("sect")
-        lbl.set_margin_top(10)
-        grid.attach(lbl, 0, r[0], 3, 1); r[0] += 1
+        lbl.set_margin_top(top)
+        grid.attach(lbl, 0, r[0], 3, 1)
+        r[0] += 1
 
     def row(label, widget, hint=None):
-        lbl = Gtk.Label(label=label); lbl.set_xalign(0)
+        lbl = Gtk.Label(label=label)
+        lbl.set_xalign(0)
+        lbl.set_valign(Gtk.Align.CENTER)
         grid.attach(lbl, 0, r[0], 1, 1)
-        grid.attach(widget, 1, r[0], 2, 1)
+        if isinstance(widget, Gtk.Widget) and widget.get_halign() == Gtk.Align.FILL:
+            grid.attach(widget, 1, r[0], 2, 1)
+        else:
+            grid.attach(widget, 1, r[0], 2, 1)
         r[0] += 1
         if hint:
-            h = Gtk.Label(label=hint); h.set_xalign(0); h.get_style_context().add_class("hint")
-            grid.attach(h, 1, r[0], 2, 1); r[0] += 1
+            h = Gtk.Label(label=hint)
+            h.set_xalign(0)
+            h.set_line_wrap(True)
+            h.get_style_context().add_class("hint")
+            grid.attach(h, 1, r[0], 2, 1)
+            r[0] += 1
 
-    # ---- General: font size ----
-    sect(T("s_general"))
+    # ---------------- General: font size (live) ----------------
+    sect(T("s_general"), top=0)
+    STEPS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0]
+    cur = [float(cfg.get("font_scale", 1.0))]
+    idx0 = min(range(len(STEPS)), key=lambda i: abs(STEPS[i] - cur[0]))
+
     fs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     btn_minus = Gtk.Button(label="\u2212")
-    fs_label = Gtk.Label(label=f"{int(cfg['font_scale']*100)}%")
+    btn_minus.set_size_request(38, -1)
+    pct = Gtk.Label(label=f"{round(STEPS[idx0]*100)}%")
+    pct.get_style_context().add_class("pct")
+    pct.set_size_request(72, -1)
+    pct.set_halign(Gtk.Align.END)
     btn_plus = Gtk.Button(label="+")
+    btn_plus.set_size_request(38, -1)
+    slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, len(STEPS) - 1, 1)
+    slider.set_draw_value(False)
+    slider.set_size_request(240, -1)
+    slider.set_increments(1, 1)
+    slider.set_value(idx0)
     fs_box.pack_start(btn_minus, False, False, 0)
-    fs_box.pack_start(fs_label, False, False, 0)
+    fs_box.pack_start(slider, False, False, 0)
     fs_box.pack_start(btn_plus, False, False, 0)
-    scale = [float(cfg.get("font_scale", 1.0))]
-    STEPS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0]
+    fs_box.pack_start(pct, False, False, 6)
 
-    def set_scale(v):
-        scale[0] = max(0.6, min(2.5, round(v, 2)))
-        fs_label.set_text(f"{int(scale[0]*100)}%")
+    busy = [False]
 
-    btn_minus.connect("clicked", lambda *_: set_scale(
-        [x for x in STEPS if x < scale[0] - 1e-6][-1] if any(x < scale[0] - 1e-6 for x in STEPS) else 0.6))
-    btn_plus.connect("clicked", lambda *_: set_scale(
-        [x for x in STEPS if x > scale[0] + 1e-6][0] if any(x > scale[0] + 1e-6 for x in STEPS) else 2.5))
+    def apply_font(*_):
+        i = int(round(slider.get_value()))
+        i = max(0, min(len(STEPS) - 1, i))
+        cur[0] = STEPS[i]
+        pct.set_text(f"{round(cur[0]*100)}%")
+        # live preview: restyle every open window right now, no save needed
+        cfg["font_scale"] = cur[0]
+        try:
+            _apply_css(_main_css(cfg))
+        except Exception as e:
+            _log(f"css reload failed: {e}")
+
+    def step(delta):
+        def handler(*_):
+            slider.set_value(min(len(STEPS) - 1, max(0, int(round(slider.get_value())) + delta)))
+        return handler
+
+    slider.connect("value-changed", apply_font)
+    btn_minus.connect("clicked", step(-1))
+    btn_plus.connect("clicked", step(+1))
     row(T("s_font"), fs_box, T("s_font_hint"))
 
-    # ---- Language ----
+    # ---------------- Language ----------------
     lang_combo = Gtk.ComboBoxText()
     lang_combo.append("zh", "中文")
     lang_combo.append("en", "English")
     lang_combo.set_active_id(cfg.get("language", "zh"))
     row(T("s_lang"), lang_combo)
 
-    # ---- Hotkeys ----
+    # ---------------- Hotkeys (press to record) ----------------
     sect(T("s_hotkeys"))
     hk_entries = {}
+    capture = {"key": None, "prev": ""}
+
+    def on_capture_key(widget, ev, k):
+        if capture["key"] != k:
+            return False
+        _log(f"capture: keyval={Gdk.keyval_name(ev.keyval)} state={int(ev.state)}")
+        if ev.keyval == Gdk.KEY_Escape:
+            widget.set_text(capture["prev"])
+            capture["key"] = None
+            return True
+        accel = accel_from_event(ev)
+        if not accel:
+            return True          # a bare modifier — keep waiting
+        widget.set_text(accel)
+        capture["key"] = None
+        accel_lbl.set_text("")
+        if "<" not in accel and not accel.startswith("F"):
+            accel_lbl.set_text(T("s_hk_weak"))
+        return True
+
     for key, label in (("record", T("s_hk_record")), ("history", T("s_hk_history")),
                        ("settings", T("s_hk_settings"))):
-        e = Gtk.Entry(); e.set_text(cfg["hotkeys"].get(key, ""))
-        e.set_width_chars(24)
-        hk_entries[key] = e
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        e = Gtk.Entry()
+        e.set_text(cfg["hotkeys"].get(key, ""))
+        e.set_width_chars(20)
+        e.set_editable(False)
+        e.set_can_focus(True)
+        e.connect("key-press-event", on_capture_key, key)
+        rec_btn = Gtk.Button(label=T("s_hk_capture"))
+        rec_btn.get_style_context().add_class("rec")
 
-        def capture(widget, ev, _k=key):
-            a = accel_from_event(ev)
-            if a:
-                hk_entries[_k].set_text(a)
+        def start_capture(_b, _k=key, _e=None):
+            _e = hk_entries[_k]
+            gw = win.get_window()
+            got = _x_focus(gw, verify=True) if gw else False
+            _pump_gui()          # let the FocusIn land before grabbing the entry
+            capture["key"] = _k
+            capture["prev"] = _e.get_text()
+            _e.set_text(T("s_hk_capturing"))
+            _e.grab_focus()
+            accel_lbl.set_text("")
+            _log(f"capture: armed {_k} xfocused={got} entry_focus={_e.has_focus()}")
             return True
-        e.connect("key-press-event", capture)
-        row(label, e)
-    hint = Gtk.Label(label=T("s_hk_hint")); hint.set_xalign(0)
+
+        rec_btn.connect("clicked", start_capture)
+        hk_entries[key] = e
+        box.pack_start(e, True, True, 0)
+        box.pack_start(rec_btn, False, False, 0)
+        row(label, box)
+    accel_lbl = Gtk.Label(label="")
+    accel_lbl.set_xalign(0)
+    accel_lbl.get_style_context().add_class("hint")
+    grid.attach(accel_lbl, 1, r[0], 2, 1)
+    r[0] += 1
+    hint = Gtk.Label(label=T("s_hk_hint"))
+    hint.set_xalign(0)
     hint.get_style_context().add_class("hint")
-    grid.attach(hint, 1, r[0], 2, 1); r[0] += 1
+    grid.attach(hint, 1, r[0], 2, 1)
+    r[0] += 1
     apply_btn = Gtk.Button(label=T("s_hk_apply"))
 
-    # ---- LLM (BYOK) ----
+    # ---------------- GitHub account + sync ----------------
+    sect(T("s_sync"))
+    acct_lbl = Gtk.Label(label="")
+    acct_lbl.set_xalign(0)
+    acct_lbl.get_style_context().add_class("acct")
+    row("GitHub", acct_lbl)
+
+    tok_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    tok_e = Gtk.Entry()
+    tok_e.set_visibility(False)
+    tok_e.set_placeholder_text("ghp_\u2026 / github_pat_\u2026")
+    login_btn = Gtk.Button(label=T("s_sync_login"))
+    gh_btn = Gtk.Button(label=T("s_sync_gh"))
+    tok_row.pack_start(tok_e, True, True, 0)
+    tok_row.pack_start(login_btn, False, False, 0)
+    tok_row.pack_start(gh_btn, False, False, 0)
+    row(T("s_sync_token"), tok_row, T("s_sync_note"))
+
+    sync_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    sync_on = sw_toggle(bool((cfg.get("sync") or {}).get("enabled", False)))
+    auto_on = sw_toggle(bool((cfg.get("sync") or {}).get("auto", True)))
+    sync_btn = Gtk.Button(label=T("s_sync_now"))
+    logout_btn = Gtk.Button(label=T("s_sync_logout"))
+    def _lab(text, cls=None):
+        l = Gtk.Label(label=text)
+        l.set_xalign(0)
+        if cls:
+            l.get_style_context().add_class(cls)
+        return l
+    sync_box.pack_start(sync_on, False, False, 0)
+    sync_box.pack_start(_lab(T("s_sync_enable")), False, False, 0)
+    sync_box.pack_start(auto_on, False, False, 4)
+    sync_box.pack_start(_lab(T("s_sync_auto")), False, False, 0)
+    sync_box.pack_start(sync_btn, False, False, 0)
+    sync_box.pack_start(logout_btn, False, False, 0)
+    grid.attach(sync_box, 1, r[0], 2, 1)
+    r[0] += 1
+
+    signup = Gtk.LinkButton.new_with_label("https://github.com/signup", T("s_sync_signup"))
+    grid.attach(signup, 1, r[0], 2, 1)
+    r[0] += 1
+    sync_lbl = Gtk.Label(label="")
+    sync_lbl.set_xalign(0)
+    sync_lbl.get_style_context().add_class("ok")
+    grid.attach(sync_lbl, 1, r[0], 2, 1)
+    r[0] += 1
+
+    def refresh_acct():
+        c = creds_load()
+        acct_lbl.set_text(T("s_sync_on", login=c.get("login") or "") if c else T("s_sync_off"))
+        acct_lbl.get_style_context().remove_class("ok")
+        acct_lbl.get_style_context().remove_class("bad")
+        acct_lbl.get_style_context().add_class("ok" if c else "bad")
+        login_btn.set_sensitive(not bool(c))
+        gh_btn.set_sensitive(not bool(c))
+        logout_btn.set_sensitive(bool(c))
+        tok_e.set_sensitive(not bool(c))
+        sync_btn.set_sensitive(bool(c))
+
+    def do_signin(token, quiet=False):
+        token = (token or "").strip()
+        if not token:
+            sync_lbl.set_text("token 为空")
+            return False
+        sync_lbl.set_text("\u2026")
+        try:
+            u = _gh("GET", "/user", token)
+        except Exception as e:
+            sync_lbl.set_text("登录失败：" + str(e)[:120])
+            sync_lbl.get_style_context().add_class("bad")
+            return False
+        creds_save(token, u.get("login", ""))
+        cfg.setdefault("sync", {})["enabled"] = True
+        save_config(cfg)
+        sync_on.set_active(True)
+        tok_e.set_text("")
+        refresh_acct()
+        ok, msg = sync_now(quiet=True)
+        sync_lbl.set_text(msg if ok == 0 else ("同步失败：" + msg[:120]))
+        reload_history_views()
+        return True
+
+    def do_sync(*_):
+        sync_lbl.set_text("\u2026")
+        import threading
+
+        def work():
+            ok, msg = sync_now(quiet=True)
+            def done():
+                sync_lbl.set_text(msg if ok == 0 else ("同步失败：" + msg[:140]))
+                sync_lbl.get_style_context().remove_class("ok")
+                sync_lbl.get_style_context().remove_class("bad")
+                sync_lbl.get_style_context().add_class("ok" if ok == 0 else "bad")
+                reload_history_views()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_logout(*_):
+        creds_clear()
+        cfg.setdefault("sync", {})["gist_id"] = ""
+        cfg["sync"]["enabled"] = False
+        save_config(cfg)
+        sync_on.set_active(False)
+        sync_lbl.set_text("已退出登录")
+        refresh_acct()
+
+    gh_btn.connect("clicked", lambda *_: do_signin(gh_token_from_cli()))
+    login_btn.connect("clicked", lambda *_: do_signin(tok_e.get_text()))
+    tok_e.connect("activate", lambda *_: do_signin(tok_e.get_text()))
+    sync_btn.connect("clicked", do_sync)
+    logout_btn.connect("clicked", do_logout)
+    refresh_acct()
+
+    # ---------------- LLM (BYOK) ----------------
     sect(T("s_llm"))
-    llm_on = Gtk.Switch(); llm_on.set_active(bool(cfg["llm"].get("enabled", True)))
-    row(T("s_llm_enable"), llm_on)
+    llm_lbl = Gtk.Label(label=T("s_llm_on"))
+    llm_lbl.set_xalign(0)
+    llm_lbl.get_style_context().add_class("ok")
+
+    def on_llm(v):
+        llm_lbl.set_text(T("s_llm_on") if v else T("s_llm_off"))
+        ctx = llm_lbl.get_style_context()
+        ctx.remove_class("ok")
+        ctx.remove_class("dim")
+        ctx.add_class("ok" if v else "dim")
+
+    llm_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    llm_on = sw_toggle(bool(cfg["llm"].get("enabled", True)), on_llm)
+    llm_box.pack_start(llm_on, False, False, 0)
+    llm_box.pack_start(llm_lbl, False, False, 0)
+    if not cfg["llm"].get("enabled", True):
+        llm_lbl.set_text(T("s_llm_off"))
+        llm_lbl.get_style_context().remove_class("ok")
+        llm_lbl.get_style_context().add_class("dim")
+    row(T("s_llm_enable"), llm_box)
 
     prov = Gtk.ComboBoxText()
     prov.append("", "\u2014")
     for name in LLM_PRESETS:
         prov.append(name, name)
     prov.set_active_id(cfg["llm"].get("provider", "custom") or "custom")
-    base_e = Gtk.Entry(); base_e.set_text(cfg["llm"].get("base_url", "")); base_e.set_width_chars(48)
-    model_e = Gtk.Entry(); model_e.set_text(cfg["llm"].get("model", "")); model_e.set_width_chars(28)
-    key_e = Gtk.Entry(); key_e.set_visibility(False)
-    key_e.set_placeholder_text("sk-\u2026")
-    key_e.set_text(cfg["llm"].get("api_key", ""))
+    base_e = Gtk.Entry()
+    base_e.set_text(cfg["llm"].get("base_url", ""))
+    base_e.set_width_chars(46)
+    model_e = Gtk.Entry()
+    model_e.set_text(cfg["llm"].get("model", ""))
+    model_e.set_width_chars(26)
+    key_e = Gtk.Entry()
+    key_e.set_visibility(False)
+    # Do not preload the key into the widget: an empty field means "keep as
+    # is", and the real key should never sit in an editable control.
+    if (cfg["llm"].get("api_key") or "").strip():
+        key_e.set_placeholder_text(T("s_key_set"))
+    else:
+        key_e.set_placeholder_text("sk-\u2026")
 
     def autofill(combo):
         pid = combo.get_active_id() or "custom"
@@ -1126,29 +1826,40 @@ def build_settings_page(cfg, win, nb):
             base_e.set_text(p["base_url"])
         if p.get("model"):
             model_e.set_text(p["model"])
+
     prov.connect("changed", autofill)
     row(T("s_llm_provider"), prov)
     row(T("s_llm_base"), base_e)
     row(T("s_llm_model"), model_e)
     row(T("s_llm_key"), key_e, T("s_llm_note"))
     test_btn = Gtk.Button(label=T("s_test"))
-    test_lbl = Gtk.Label(label=""); test_lbl.set_xalign(0)
+    test_lbl = Gtk.Label(label="")
+    test_lbl.set_xalign(0)
     test_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     test_box.pack_start(test_btn, False, False, 0)
     test_box.pack_start(test_lbl, False, False, 0)
-    grid.attach(test_box, 1, r[0], 2, 1); r[0] += 1
+    grid.attach(test_box, 1, r[0], 2, 1)
+    r[0] += 1
 
-    # ---- ASR ----
+    # ---------------- ASR ----------------
     sect(T("s_asr"))
-    sock_e = Gtk.Entry(); sock_e.set_text(cfg["asr"].get("socket", "")); sock_e.set_width_chars(48)
+    sock_e = Gtk.Entry()
+    sock_e.set_text(cfg["asr"].get("socket", ""))
+    sock_e.set_width_chars(48)
+    sock_e.get_style_context().add_class("sock")
     row("socket", sock_e)
 
-    # ---- footer ----
+    # ---------------- footer ----------------
     foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-    foot.set_margin_start(16); foot.set_margin_end(16); foot.set_margin_top(10); foot.set_margin_bottom(14)
-    msg = Gtk.Label(label=""); msg.set_xalign(0)
+    foot.set_margin_start(16)
+    foot.set_margin_end(16)
+    foot.set_margin_top(10)
+    foot.set_margin_bottom(14)
+    msg = Gtk.Label(label="")
+    msg.set_xalign(0)
     foot.pack_start(msg, True, True, 0)
-    cancel = Gtk.Button(label=T("s_cancel")); cancel.connect("clicked", lambda *_: win.destroy())
+    cancel = Gtk.Button(label=T("s_cancel"))
+    cancel.connect("clicked", lambda *_: win.destroy())
     save = Gtk.Button(label=T("s_save"))
     foot.pack_end(save, False, False, 0)
     foot.pack_end(apply_btn, False, False, 0)
@@ -1157,24 +1868,39 @@ def build_settings_page(cfg, win, nb):
 
     def collect():
         new = json.loads(json.dumps(cfg))
-        new["font_scale"] = scale[0]
+        new["font_scale"] = cur[0]
         new["language"] = lang_combo.get_active_id() or "zh"
         for k, e in hk_entries.items():
-            new["hotkeys"][k] = e.get_text().strip()
+            t = e.get_text().strip()
+            if t and "\u2026" not in t and t != T("s_hk_capturing"):
+                new["hotkeys"][k] = t
         new["llm"].update({
             "enabled": llm_on.get_active(),
             "provider": prov.get_active_id() or "custom",
             "base_url": base_e.get_text().strip(),
             "model": model_e.get_text().strip(),
-            "api_key": key_e.get_text().strip(),
         })
+        # Never clobber a working key with an empty field: the entry shows a
+        # placeholder, so "left blank" means "keep the stored key".
+        typed_key = key_e.get_text().strip()
+        if typed_key and "\u2026" not in typed_key:
+            new["llm"]["api_key"] = typed_key
         new["asr"]["socket"] = sock_e.get_text().strip()
+        old_sync = new.get("sync") or {}
+        new["sync"] = {
+            "enabled": sync_on.get_active(),
+            "auto": auto_on.get_active(),
+            "proxy": old_sync.get("proxy", "") or "",
+            "gist_id": old_sync.get("gist_id", "") or "",
+        }
         return new
 
     def do_test(*_):
         test_lbl.set_text("\u2026")
         ok, m = llm_test(collect())
         test_lbl.set_text(("OK: " + m) if ok else ("FAIL: " + m))
+        test_lbl.get_style_context().remove_class("ok")
+        test_lbl.get_style_context().remove_class("bad")
         test_lbl.get_style_context().add_class("ok" if ok else "bad")
 
     def do_apply_hk(*_):
@@ -1185,11 +1911,14 @@ def build_settings_page(cfg, win, nb):
     def do_save(*_):
         new = collect()
         save_config(new)
-        cfg.clear(); cfg.update(new)
-        _apply_css(_main_css(cfg))     # live font-size change in this window
+        cfg.clear()
+        cfg.update(new)
+        _apply_css(_main_css(cfg))
         msg.set_text(T("s_saved"))
+        msg.get_style_context().remove_class("bad")
         msg.get_style_context().add_class("ok")
-        install(new, quiet=True)       # keep wrappers/hotkeys in sync
+        install(new, quiet=True)
+        refresh_acct()
 
     test_btn.connect("clicked", do_test)
     apply_btn.connect("clicked", do_apply_hk)
@@ -1248,10 +1977,29 @@ def run_main(cfg, tab="history"):
             return True
         return False
     win.connect("key-press-event", on_key)
+
+    def on_button(_w, ev):
+        # An override-redirect window never receives focus from the WM, so text
+        # fields and key capture would be dead. Take focus ourselves on click.
+        gw = win.get_window()
+        if gw:
+            _x_focus(gw)
+        return False
+    win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    win.connect("button-press-event", on_button)
+
     win.show_all()
     nb.set_current_page(1 if tab == "settings" else 0)  # must come AFTER show_all
     _log(f"run_main tab={tab!r} pages={nb.get_n_pages()} current={nb.get_current_page()}")
     win.present_with_time(Gtk.get_current_event_time() or 0)
+
+    def take_focus_once():
+        gw = win.get_window()
+        if gw:
+            ok = _x_focus(gw, verify=True)
+            _log(f"take_focus: {ok}")
+        return False
+    GLib.timeout_add(150, take_focus_once)
     Gtk.main()
 
 
@@ -1274,12 +2022,19 @@ def _gget(path, key):
 
 
 def _wrapper(path_script, cmd, py, script):
-    """Write a tiny shell wrapper so the hotkey always uses the right python."""
+    """Write a tiny shell wrapper so the hotkey always uses the right python.
+
+    Everything the wrapper prints is appended to a log: when a hotkey entry
+    dies mid-way, its traceback is the only evidence we get.
+    """
     os.makedirs(os.path.dirname(path_script), exist_ok=True)
     with open(path_script, "w") as f:
-        f.write(f'#!/bin/sh\nexport DISPLAY="${{DISPLAY:-:0}}"\n'
+        f.write(f'#!/bin/sh\n'
+                f'export DISPLAY="${{DISPLAY:-:0}}"\n'
+                f'LOG="${{SPEAKTYPE_LOG:-/tmp/speaktype-record.log}}"\n'
                 f'PY="{py}"\n[ -x "$PY" ] || PY=python3\n'
-                f'exec "$PY" "{script}" {cmd} "$@"\n')
+                f'printf -- \'--- %s %s\\n\' "$(date -Is)" "$*" >> "$LOG"\n'
+                f'exec "$PY" "{script}" {cmd} "$@" >> "$LOG" 2>&1\n')
     os.chmod(path_script, 0o755)
     return path_script
 
@@ -1570,12 +2325,21 @@ def _process(cfg):
     if not final:
         result_write("empty")
         return 0
+    # Save to history BEFORE pasting: a paste failure must never lose the text.
+    history_append(final)
     if os.environ.get("SPEAKTYPE_DRY_RUN") == "1":
         print("[dry-run] not pasted")
     else:
-        type_text(final, cfg)
-        history_append(final)
-        print("[typed]")
+        try:
+            type_text(final, cfg)
+            print("[typed]")
+        except Exception as e:
+            _log(f"paste failed: {type(e).__name__}: {e}")
+            print(f"paste failed: {type(e).__name__}: {e}", file=sys.stderr)
+    try:
+        sync_auto_trigger()          # fire-and-forget cloud sync, throttled
+    except Exception as e:
+        _log(f"sync trigger failed: {e}")
     result_write("ok", len(final))
     return 0
 
@@ -1615,6 +2379,10 @@ def main(argv=None):
     p_inst.add_argument("--quiet", action="store_true")
     p_test = sub.add_parser("test", help="record N seconds and transcribe")
     p_test.add_argument("-s", "--seconds", type=int, default=4)
+    sub.add_parser("sync", help="push/pull history via your private GitHub gist")
+    p_login = sub.add_parser("login", help="sign in with a GitHub token (gist scope)")
+    p_login.add_argument("token", nargs="?", default="", help="token, or omit to use `gh auth token`")
+    sub.add_parser("logout", help="forget the stored GitHub token")
     sub.add_parser("version")
     args = ap.parse_args(argv)
 
@@ -1638,6 +2406,31 @@ def main(argv=None):
         return 0
     if args.cmd == "test":
         return cmd_test(cfg, args.seconds)
+    if args.cmd == "sync":
+        return sync_now(quiet=getattr(args, "quiet", False))[0]
+    if args.cmd == "login":
+        tok = (getattr(args, "token", "") or "").strip() or gh_token_from_cli()
+        if not tok:
+            print("no token: pass one, or run `gh auth login` first")
+            return 2
+        try:
+            u = _gh("GET", "/user", tok)
+        except Exception as e:
+            print(f"sign-in failed: {e}")
+            return 1
+        creds_save(tok, u.get("login", ""))
+        cfg.setdefault("sync", {})["enabled"] = True
+        cfg["sync"]["auto"] = True
+        save_config(cfg)
+        print(f"signed in as @{u.get('login','?')}")
+        return sync_now(quiet=False)[0]
+    if args.cmd == "logout":
+        creds_clear()
+        cfg.setdefault("sync", {})["enabled"] = False
+        cfg["sync"]["gist_id"] = ""
+        save_config(cfg)
+        print("signed out")
+        return 0
     ap.print_help()
     return 1
 
