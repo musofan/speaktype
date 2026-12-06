@@ -1,0 +1,6 @@
+# local state — never commit keys or data
+*.log
+__pycache__/
+*.pyc
+settings.json
+*.wav

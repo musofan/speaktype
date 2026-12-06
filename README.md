@@ -1,0 +1,113 @@
+# SpeakType
+
+**Global voice input for Linux.** Press a hotkey, speak naturally, press it again —
+your words land as clean text in whatever window you were typing in. An
+open-source, bring-your-own-key alternative to Typeless / Wispr Flow, built on
+the local [VoCoType](https://www.nextscene.cn/) offline ASR engine.
+
+![recording overlay](docs/overlay.png)
+
+- **Dictate anywhere** — recording is re-focused and pasted (Ctrl+V / Ctrl+Shift+V) into the window that had focus when you started, terminal-aware.
+- **Stop however is natural** — the same hotkey toggles, and **Esc** ends a recording too (a passive X11 grab, so it works without stealing focus). A stop can never bounce back into a new recording: toggles are serialized with a lock, a stray repeat inside the cooldown is dropped, and nothing can start while the previous clip is still being transcribed.
+- **Live feedback you can trust** — floating card with timer, mic level meter, and streaming live subtitles while you speak; after you stop it shows *transcribing → polishing 3/6 → typed 214 chars / noise ignored / failed*, so "I talked for a minute and nothing happened" can't sneak up on you.
+- **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …) to remove filler words and fix punctuation. Long dictations are split into sentence chunks and polished in parallel; a failed chunk falls back to raw text, never lost.
+- **Nothing is lost** — every successful dictation is saved to a local history you can search, re-copy, or delete. Text also stays on the clipboard after pasting.
+- **One window** — history + settings in a single tabbed window.
+
+| history | settings |
+|---|---|
+| ![history](docs/history.png) | ![settings](docs/settings.png) |
+
+## Requirements
+
+- Linux, X11 (GNOME tested)
+- Python 3.8+ with **PyGObject** (`python3-gi` / GTK 3) and, for the overlay,
+  **tkinter** — the app auto-detects which interpreter has which, and installers
+  pick the right one per window
+- `pipewire` (`pw-record`), `xdotool`, `xclip`, `notify-send`
+- A running **VoCoType** engine (v5.0.9, unix-socket mode) for offline ASR
+
+## Quick start
+
+```bash
+git clone https://github.com/musofan/speaktype.git
+cd speaktype
+python3 speaktype.py install     # installs wrappers + GNOME hotkeys
+python3 speaktype.py test -s 4   # record 4s, transcribe, print — health check
+```
+
+Default hotkeys (change them in the settings tab, then *Apply hotkeys*):
+
+| action | default |
+|---|---|
+| start recording | `F9` |
+| stop recording | `F9` again, or `Esc` |
+| history + settings window | `Super+F9` (alt: `Ctrl+Alt+H`) |
+| settings window | `Ctrl+Alt+S` |
+
+`install` retires any legacy bindings that share those keys — two handlers on one
+key is exactly how a stop turns into a fresh recording.
+
+> Esc is grabbed only while a recording is in progress; the grab is released the
+> moment it ends, so Esc behaves normally in every other app.
+
+## BYOK: your own LLM for polishing
+
+Settings → **AI polish (BYOK)**. Pick a preset (DeepSeek, OpenAI, Groq,
+SiliconFlow, Ollama…) or *custom*, paste a Base URL + model, and either save the
+key locally or export it:
+
+```bash
+export SPEAKTYPE_API_KEY=sk-…      # preferred; never written to disk
+```
+
+Keys live in `~/.config/speaktype/settings.json` (never committed) or in the
+environment. `Test LLM connection` in the settings tab round-trips a real
+request so you know it works before dictating.
+
+## Single file, no dependencies
+
+Everything — ASR client, LLM polish, paste engine, overlay, history, settings,
+hotkey installer — is one ~1400-line `speaktype.py` with a stdlib-only import
+surface (PyGObject/tkinter are imported lazily per window):
+
+```bash
+python3 speaktype.py --help
+# record | overlay | history | settings | install | test | version
+```
+
+## Configuration
+
+`~/.config/speaktype/settings.json` (auto-created from defaults; a legacy
+`~/.config/vocotype/config.json` and its history are migrated on first run).
+
+```json
+{
+  "language": "zh",
+  "font_scale": 1.0,
+  "hotkeys": {"record": "F9", "history": "<Super>F9", "settings": "<Control><Alt>s"},
+  "llm": {"enabled": true, "provider": "custom", "base_url": "…/v1",
+           "model": "deepseek-flash", "max_tokens": 8192, "chunk_chars": 250, "workers": 6},
+  "asr": {"socket": "/run/user/1000/vocotype-fcitx5.sock", "sample_rate": 16000}
+}
+```
+
+- **Font size** — the `− / +` stepper rescales every window (75%–200%), live.
+- **Language** — UI strings switch between 中文 / English on save.
+
+## Known quirks (documented, not hidden)
+
+- Some GNOME/mutter sessions never map client windows; SpeakType sets
+  `override-redirect` at realize time so panels always show. Consequence: the
+  panels take mouse input but may not receive keyboard focus — delete/copy are
+  one click away for that reason.
+- Tk on some distros only exposes ~47 X core fonts (no Noto). The overlay
+  probes `tkfont.families()` and picks the first CJK-capable family
+  (`song ti`, `Noto Sans CJK SC`, …) so Chinese never renders as tofu.
+- Paste keeps the dictated text on the clipboard *on purpose*: restoring the
+  old clipboard means a manual Ctrl+V pastes stale content.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Not affiliated with Typeless or VoCoType;
+VoCoType is a product of NeXT-Scene.
