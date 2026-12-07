@@ -7,11 +7,12 @@ the local [VoCoType](https://www.nextscene.cn/) offline ASR engine.
 
 ![recording overlay](docs/overlay.png)
 
-- **Dictate anywhere** — recording is re-focused and pasted (Ctrl+V / Ctrl+Shift+V) into the window that had focus when you started, terminal-aware.
+- **Dictate anywhere** — the window holding *real* keyboard focus at record start is captured with `XGetInputFocus` (not the stale `_NET_ACTIVE_WINDOW`), given focus back at paste time, and then pasted with the right key: Ctrl+V normally, Ctrl+Shift+V in terminals (WM_CLASS read via Xlib).
 - **Stop however is natural** — the same hotkey toggles, and **Esc** ends a recording too (a passive X11 grab, so it works without stealing focus). A stop can never bounce back into a new recording: toggles are serialized with a lock, a stray repeat inside the cooldown is dropped, and nothing can start while the previous clip is still being transcribed.
 - **Live feedback you can trust** — floating card with timer, mic level meter, and streaming live subtitles while you speak; after you stop it shows *transcribing → polishing 3/6 → typed 214 chars / noise ignored / failed*, so "I talked for a minute and nothing happened" can't sneak up on you.
 - **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …) to remove filler words and fix punctuation. Long dictations are split into sentence chunks and polished in parallel; a failed chunk falls back to raw text, never lost.
-- **Nothing is lost** — every successful dictation is saved to a local history you can search, re-copy, or delete. Text also stays on the clipboard after pasting.
+- **Nothing is lost** — the transcript is written to history *before* the paste, so a paste failure can't swallow your words; the text also stays on the clipboard afterwards for a manual Ctrl+V.
+- **History, newest first** — the latest dictation sits on top. `Polish` re-runs your LLM on the selected entry (display only, the stored text is untouched) and `Copy` puts it on the clipboard.
 - **One window** — history + settings in a single tabbed window.
 
 | history | settings |

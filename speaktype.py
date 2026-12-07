@@ -228,6 +228,12 @@ _STR = {
     "v_copied":      {"zh": "已复制 {n} 字（{ts}），现在可以 Ctrl+V 粘贴", "en": "Copied {n} chars ({ts}) — Ctrl+V to paste"},
     "v_deleted":     {"zh": "已删除一条（{ts}），还剩 {n} 条", "en": "Deleted one ({ts}), {n} left"},
     "v_empty":       {"zh": "（暂无历史记录）", "en": "(no history yet)"},
+    "v_copy":        {"zh": "复制", "en": "Copy"},
+    "v_polish":      {"zh": "润色", "en": "Polish"},
+    "v_polishing":   {"zh": "润色中…", "en": "Polishing…"},
+    "v_polished":    {"zh": "已润色（{n} 字）", "en": "Polished ({n} chars)"},
+    "v_polish_fail": {"zh": "润色失败：{msg}", "en": "Polish failed: {msg}"},
+    "v_copied_short": {"zh": "已复制 {n} 字", "en": "Copied {n} chars"},
     "v_tab":         {"zh": "历史", "en": "History"},
     "s_tab":         {"zh": "设置", "en": "Settings"},
     "m_title":       {"zh": "SpeakType 语音输入", "en": "SpeakType voice input"},
@@ -560,35 +566,42 @@ def clip_write(data):
 
 
 def type_text(text, cfg):
-    """Clipboard + Ctrl+V into the window that had focus when recording started.
-    Never restores the old clipboard: the text stays pasteable by hand."""
+    """Put the text on the clipboard, focus the window the user was typing in,
+    then send the paste key.
+
+    Two things here matter more than they look:
+      * focus comes from XGetInputFocus captured at recording start, not from
+        _NET_ACTIVE_WINDOW (stale without a focus-tracking WM) and not from
+        `xdotool windowactivate --sync` (times out on this session);
+      * the paste key depends on WM_CLASS, because terminals want Ctrl+Shift+V
+        — read via Xlib, since this xdotool build has no getwindowclassname.
+    """
     xdo = _bin("xdotool")
-    cur = win_id()
-    print(f"[paste] focus id={cur} class={win_class(cur)} name={win_name(cur)!r}")
-    target = ""
-    try:
-        target = open(TARGET_FILE).read().strip()
-    except Exception:
-        pass
-    if cfg["paste"].get("activate_target", True) and target and target != cur:
-        if activate(target):
-            print(f"[paste] activated target {target} ({win_name(target)!r})")
-            cls = win_class(target)
-        else:
-            target = ""
-    if not target:
-        target, cls = cur, win_class(cur)
+    cur = _x_focus_window()
+    rec_wid, rec_cls = _read_target()
+    cls = rec_cls or _x_wm_class(_x_toplevel(cur or rec_wid))
+    print(f"[paste] now={cur} recorded={rec_wid} class={cls!r} "
+          f"name={win_name(rec_wid or cur)!r}")
+
     key = "ctrl+shift+v" if any(t in cls for t in TERMINALS) else "ctrl+v"
     if not clip_write(text.encode()):
         print("[paste] WARN clipboard write unverified")
-    time.sleep(0.25)
-    subprocess.run([xdo, "key", "--clearmodifiers", key], timeout=5,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env())
-    time.sleep(0.4)
+    if rec_wid and rec_wid != cur and cfg["paste"].get("activate_target", True):
+        if _x_restore_focus(rec_wid):
+            print(f"[paste] focus restored to {rec_wid}")
+        else:
+            print(f"[paste] WARN could not focus {rec_wid}; pasting into {cur}")
+    else:
+        time.sleep(0.1)
+    time.sleep(0.2)
+    r = subprocess.run([xdo, "key", "--clearmodifiers", key], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env())
+    time.sleep(0.35)
     back = clip_read()
     ok = back == text.encode()
-    print(f"[paste] {'OK' if ok else 'CHECK'} {len(text)} chars -> {win_name(target)!r} "
-          f"(clipboard kept={'yes' if ok else 'no'})")
+    where = win_name(_x_focus_window())
+    print(f"[paste] {'OK' if ok else 'CHECK'} {len(text)} chars via {key} "
+          f"-> {where!r} (xdotool rc={r.returncode}, clipboard kept={'yes' if ok else 'no'})")
     return ok
 
 
@@ -1216,6 +1229,131 @@ _XLIB = None
 _XDISP = None
 
 
+def _x_focus_window():
+    """The X window that currently has keyboard focus (0 if unknown).
+
+    This is what the user is really typing into; _NET_ACTIVE_WINDOW is stale
+    on sessions where the WM does not track focus properly.
+    """
+    try:
+        import ctypes
+        lib, dpy = _x_display()
+        w = ctypes.c_ulong(0)
+        rev = ctypes.c_int(0)
+        lib.XGetInputFocus(dpy, ctypes.byref(w), ctypes.byref(rev))
+        return int(w.value)
+    except Exception:
+        return 0
+
+
+def _x_toplevel(xid):
+    """Walk parents up to the app window (immediate child of the root)."""
+    try:
+        import ctypes
+        lib, dpy = _x_display()
+        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        cur = ctypes.c_ulong(xid)
+        for _ in range(64):
+            root = ctypes.c_ulong(0)
+            parent = ctypes.c_ulong(0)
+            kids = ctypes.POINTER(ctypes.c_ulong)()
+            nkids = ctypes.c_uint(0)
+            if not lib.XQueryTree(dpy, cur, ctypes.byref(root), ctypes.byref(parent),
+                                  ctypes.byref(kids), ctypes.byref(nkids)):
+                return xid
+            if kids:
+                lib.XFree(ctypes.cast(kids, ctypes.c_void_p))
+            if parent.value == 0 or parent.value == root.value:
+                return int(cur.value)
+            cur = ctypes.c_ulong(parent.value)
+        return xid
+    except Exception:
+        return xid
+
+
+def _x_wm_class(xid):
+    """WM_CLASS (lowercased res_class) of a window, read via Xlib.
+
+    `xdotool getwindowclassname` does not exist in every build — this one
+    lacks it — so the terminal check used to always see an empty string.
+    """
+    try:
+        import ctypes
+        lib, dpy = _x_display()
+
+        class XClassHint(ctypes.Structure):
+            _fields_ = [("res_name", ctypes.c_void_p), ("res_class", ctypes.c_void_p)]
+
+        lib.XGetClassHint.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                      ctypes.POINTER(XClassHint)]
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        hint = XClassHint()
+        if lib.XGetClassHint(dpy, ctypes.c_ulong(xid), ctypes.byref(hint)):
+            cls = ""
+            if hint.res_class:
+                # must read the raw pointer: c_char_p would copy and XFree the copy
+                cls = ctypes.string_at(hint.res_class).decode("utf-8", "replace").lower()
+            for p in (hint.res_name, hint.res_class):
+                if p:
+                    lib.XFree(ctypes.c_void_p(p))
+            return cls
+    except Exception:
+        pass
+    return ""
+
+
+def _x_restore_focus(xid, timeout=1.5):
+    """Give keyboard focus back to a specific window; True when it took."""
+    if not xid:
+        return False
+    try:
+        import ctypes
+        lib, dpy = _x_display()
+        lib.XSetInputFocus(dpy, ctypes.c_ulong(int(xid)), 1, 0)  # RevertToPointerRoot
+        lib.XFlush(dpy)
+        end = time.time() + timeout
+        while time.time() < end:
+            if _x_focus_window() == int(xid):
+                return True
+            time.sleep(0.05)
+    except Exception as e:
+        _log(f"restore focus failed: {type(e).__name__}: {e}")
+    return False
+
+
+def _save_target():
+    """Remember the focused window + its app class at recording start."""
+    wid = _x_focus_window()
+    cls = _x_wm_class(_x_toplevel(wid)) if wid else ""
+    try:
+        with open(TARGET_FILE, "w") as f:
+            f.write(f"{wid}\t{cls}")
+    except Exception:
+        pass
+    _log(f"target: wid={wid} class={cls!r}")
+    return wid, cls
+
+
+def _read_target():
+    try:
+        raw = open(TARGET_FILE).read().strip()
+    except Exception:
+        return 0, ""
+    if "\t" in raw:
+        w, c = raw.split("\t", 1)
+    else:                       # legacy file: bare window id
+        w, c = raw, ""
+    try:
+        return int(w.strip()), c.strip()
+    except Exception:
+        return 0, c.strip()
+
+
 def _x_focus(gw, verify=False):
     """Give an override-redirect window real X keyboard focus.
 
@@ -1276,7 +1414,24 @@ def build_history_page(cfg, win, nb):
     view.set_left_margin(14); view.set_right_margin(14)
     view.set_top_margin(12); view.set_bottom_margin(12)
     sw_r = Gtk.ScrolledWindow(); sw_r.add(view)
-    paned.pack2(sw_r, True, False)
+
+    right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    bar.set_margin_start(12); bar.set_margin_end(12)
+    bar.set_margin_top(8); bar.set_margin_bottom(2)
+    meta = Gtk.Label(label="")
+    meta.set_xalign(0)
+    meta.get_style_context().add_class("hint")
+    bar.pack_start(meta, True, True, 0)
+    polish_btn = Gtk.Button(label=T("v_polish"))
+    polish_btn.get_style_context().add_class("rec")
+    copy_btn = Gtk.Button(label=T("v_copy"))
+    copy_btn.get_style_context().add_class("rec")
+    bar.pack_end(copy_btn, False, False, 0)
+    bar.pack_end(polish_btn, False, False, 0)
+    right.pack_start(bar, False, False, 0)
+    right.pack_start(sw_r, True, True, 0)
+    paned.pack2(right, True, False)
 
     bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     bot.set_margin_start(16); bot.set_margin_end(16); bot.set_margin_top(8); bot.set_margin_bottom(10)
@@ -1286,11 +1441,12 @@ def build_history_page(cfg, win, nb):
     bot.pack_end(delbtn, False, False, 0)
     page.pack_start(bot, False, False, 0)
 
-    entries = history_entries()
+    entries = list(reversed(history_entries()))   # newest first
     rows = []
 
     def reload_rows(reselect=0):
-        entries[:] = history_entries()   # re-read: sync / another window may have changed it
+        # re-read: sync / another window may have changed it; newest first
+        entries[:] = list(reversed(history_entries()))
         for r in rows:
             lst.remove(r)
         rows.clear()
@@ -1314,26 +1470,66 @@ def build_history_page(cfg, win, nb):
         if row is None or getattr(row, "idx", None) is None:
             return
         ts, text = entries[row.idx]
-        view.get_buffer().set_text(f"[{ts}]  共{len(text)}字\n\n{text}")
+        meta.set_text(f"[{ts}]  共{len(text)}字")
+        view.get_buffer().set_text(text)
+        polish_btn.set_sensitive(bool(text.strip()))
+
+    def current_text():
+        buf = view.get_buffer()
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
 
     def on_copy(*_):
-        i = sel_idx()
-        if i is None: return
-        ts, text = entries[i]
-        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); cb.set_text(text, -1); cb.store()
-        status.set_text(T("v_copied", n=len(text), ts=ts))
+        text = current_text().strip()
+        if not text:
+            return
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(text, -1)
+        cb.store()
+        status.set_text(T("v_copied_short", n=len(text)))
 
     def on_del(*_):
         i = sel_idx()
         if i is None or not entries: return
         ts, _t = entries[i]
         del entries[i]
-        history_rewrite(entries)
+        # entries is newest-first for display; write the file back chronologically
+        history_rewrite(list(reversed(entries)))
         history_tombstone(ts)      # so a later sync won't bring it back
-        reload_rows(); view.get_buffer().set_text("")
+        reload_rows(); view.get_buffer().set_text(""); meta.set_text("")
         status.set_text(T("v_deleted", ts=ts, n=len(entries)))
         if rows and entries:
             lst.select_row(rows[min(i, len(entries) - 1)])
+
+    def on_polish(*_):
+        i = sel_idx()
+        if i is None:
+            return
+        _ts, text = entries[i]
+        if not text.strip():
+            return
+        polish_btn.set_sensitive(False)
+        status.set_text(T("v_polishing"))
+
+        def work():
+            try:
+                out = polish(cfg, text)
+                if not out:
+                    raise RuntimeError("empty result")
+            except Exception as e:
+                GLib.idle_add(_polish_done, None, f"{type(e).__name__}: {e}")
+            else:
+                GLib.idle_add(_polish_done, out, None)
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+
+    def _polish_done(out, err):
+        polish_btn.set_sensitive(True)
+        if err:
+            status.set_text(T("v_polish_fail", msg=err[:60]))
+            return False
+        view.get_buffer().set_text(out)
+        status.set_text(T("v_polished", n=len(out)))
+        return False
 
     def nav(step):
         if not entries: return
@@ -1353,6 +1549,8 @@ def build_history_page(cfg, win, nb):
     lst.connect("row-activated", on_copy)
     lst.connect("key-press-event", on_list_key)
     delbtn.connect("clicked", on_del)
+    copy_btn.connect("clicked", on_copy)
+    polish_btn.connect("clicked", on_polish)
     _HIST_RELOAD.append(reload_rows)
     reload_rows()
     if rows and entries:
@@ -2161,11 +2359,7 @@ def _start_recording(cfg, now):
             os.remove(p)
         except Exception:
             pass
-    try:
-        with open(TARGET_FILE, "w") as f:
-            f.write(win_id())
-    except Exception:
-        pass
+    _save_target()            # focus window + app class, for the paste later
     proc = subprocess.Popen(
         ["pw-record", "--channels", "1", "--rate", str(cfg["asr"]["sample_rate"]),
          "--format", "s16", WAV_FILE],
