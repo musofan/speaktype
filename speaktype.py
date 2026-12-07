@@ -204,7 +204,7 @@ def _log(msg):
 # ----------------------------------------------------------------------------
 _STR = {
     # overlay / recording
-    "rec_title":     {"zh": "录音中 · {key} 或 Esc 结束", "en": "Recording · {key} or Esc to finish"},
+    "rec_title":     {"zh": "录音中 · {key} 结束 / Esc 取消", "en": "Recording · {key} to finish, Esc to cancel"},
     "rec_hint":      {"zh": "对着麦克风说话，文字会实时显示", "en": "Speak into the mic — live text appears here"},
     "rec_died":      {"zh": "录音进程异常终止，请再按一次 {key}", "en": "Recorder died — press {key} again"},
     "st_asr":        {"zh": "转写中…", "en": "Transcribing…"},
@@ -220,6 +220,8 @@ _STR = {
     "st_error":      {"zh": "识别失败", "en": "Recognition failed"},
     "st_error_sub":  {"zh": "文字没生成，按 F9 重试；详情见 /tmp/speaktype-record.log",
                       "en": "Nothing generated — press F9 again; see /tmp/speaktype-record.log"},
+    "st_cancel":     {"zh": "已取消", "en": "Cancelled"},
+    "st_cancel_sub": {"zh": "这段录音已丢弃，不会识别", "en": "Clip discarded — nothing was transcribed"},
     # viewer
     "v_title":       {"zh": "语音识别历史", "en": "Voice input history"},
     "v_hint":        {"zh": "双击或回车复制    Delete 删除    Esc 关闭", "en": "Double-click/Enter copy   Delete removes   Esc closes"},
@@ -1071,6 +1073,10 @@ def run_overlay(cfg):
             elif code == "empty":
                 title.config(text=T("st_empty"), fg=COL_YEL)
                 sub.config(text=T("st_empty_sub"))
+            elif code == "cancel":
+                title.config(text=T("st_cancel"), fg=COL_DIM)
+                sub.config(text=T("st_cancel_sub"))
+                cancelled[0] = True
             elif code.startswith("error"):
                 msg = code.split(":", 1)[1] if ":" in code else ""
                 title.config(text=T("st_error"), fg=COL_RED)
@@ -1082,6 +1088,7 @@ def run_overlay(cfg):
         return False
 
     stall = [0]
+    cancelled = [False]
 
     def tick():
         if not root.winfo_exists():
@@ -1094,7 +1101,7 @@ def run_overlay(cfg):
                     result.pack()
             else:
                 if paint_stopped():
-                    root.after(3000, root.destroy)
+                    root.after(1200 if cancelled[0] else 3000, root.destroy)
                     return
                 # Watchdog: if the worker died before writing a result, do not
                 # sit on "transcribing" forever — say so and close.
@@ -2379,6 +2386,45 @@ def _start_recording(cfg, now):
     return 0
 
 
+def cancel_recording(cfg, now, quiet=False):
+    """Esc = throw the clip away: no ASR, no polish, no paste, no history.
+
+    Deliberately not serialized by _lock_toggle: cancellation should win even
+    while the normal stop path is busy; it only touches files it owns.
+    """
+    open(STOP_FILE, "w").write(str(now))     # arm the same post-stop cooldown
+    _kill_esc_grabber()
+    if not os.path.exists(STATE_FILE):
+        return 0
+    os.remove(STATE_FILE)
+    rec_pid = 0
+    try:
+        rec_pid = int(open(PID_FILE).read().strip())
+        os.kill(rec_pid, 2)                  # SIGINT -> pw-record flushes and exits
+    except Exception:
+        pass
+    # wait for the recorder to actually exit, otherwise it can write the wav back
+    for _ in range(30):
+        if not rec_pid:
+            break
+        try:
+            os.kill(rec_pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    for f in (WAV_FILE, PROG_FILE):
+        try:
+            os.remove(f)
+        except Exception:
+            pass
+    result_write("cancel")
+    if not quiet:
+        _notify("已取消，这段录音已丢弃" if cfg["language"] == "zh"
+                else "Cancelled — clip discarded")
+    _log("cancel: clip discarded, no ASR/polish/paste")
+    return 0
+
+
 def _stop_recording(cfg, now):
     open(STOP_FILE, "w").write(str(now))  # cooldown marker — see record_toggle
     _kill_esc_grabber()
@@ -2487,8 +2533,8 @@ def escwait(cfg):
                 if etype == 2:  # KeyPress (masked against core events)
                     x11.XUngrabKey(dpy_p, esc_kc, AnyModifier, root)
                     x11.XFlush(dpy_p)
-                    _log("escwait: Esc pressed -> stop")
-                    subprocess.Popen([sys.executable, os.path.abspath(__file__), "stop"],
+                    _log("escwait: Esc pressed -> cancel")
+                    subprocess.Popen([sys.executable, os.path.abspath(__file__), "cancel"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     return 0
             else:
@@ -2565,6 +2611,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("record", help="toggle recording (hotkey entry)")
     sub.add_parser("stop", help="stop the current recording (idempotent)")
+    sub.add_parser("cancel", help="discard the current recording (no ASR/paste)")
     sub.add_parser("escwait", help="internal: grab Esc while recording")
     sub.add_parser("overlay", help="recording overlay window")
     sub.add_parser("history", help="history viewer")
@@ -2589,6 +2636,8 @@ def main(argv=None):
     if args.cmd == "stop":
         with _lock_toggle():
             return _stop_recording(cfg, int(time.time() * 1000))
+    if args.cmd == "cancel":
+        return cancel_recording(cfg, int(time.time() * 1000))
     if args.cmd == "escwait":
         return escwait(cfg)
     if args.cmd == "overlay":
