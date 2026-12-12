@@ -59,6 +59,9 @@ PID_FILE = os.path.join(RUN_DIR, f"{APP}-rec.pid")
 START_FILE = os.path.join(RUN_DIR, f"{APP}-rec.start")
 PROG_FILE = os.path.join(RUN_DIR, f"{APP}-rec.progress")
 TARGET_FILE = os.path.join(RUN_DIR, f"{APP}-rec.target")
+WATCH_PID_FILE = os.path.join(RUN_DIR, f"{APP}-watch.pid")
+AUTOSTART_DIR = os.environ.get("XDG_CONFIG_HOME", _home(".config")) + "/autostart"
+AUTOSTART_FILE = os.path.join(AUTOSTART_DIR, f"{APP}-altwatch.desktop")
 STOP_FILE = os.path.join(RUN_DIR, f"{APP}-rec.stopped")   # cooldown after a stop
 BUSY_FILE = os.path.join(RUN_DIR, f"{APP}-rec.busy")     # transcription in progress
 ESC_PID_FILE = os.path.join(RUN_DIR, f"{APP}-rec.esc.pid")
@@ -2250,9 +2253,11 @@ def install(cfg, quiet=False):
     script = os.path.abspath(__file__)
     py_gui = _python_with(["gi"])
     py_tk = _python_with(["tkinter"])
+    rec_hotkey = (cfg["hotkeys"].get("record") or "").strip()
+    bare = _is_bare_modifier(rec_hotkey)     # e.g. right Alt -> own grabber
     jobs = {
         "record":   (_wrapper(os.path.join(bindir, "speaktype-f9.sh"), "record", py_tk, script),
-                     cfg["hotkeys"]["record"], "speaktype-record"),
+                     "" if bare else rec_hotkey, "speaktype-record"),
         "history":  (_wrapper(os.path.join(bindir, "speaktype-history.sh"), "history", py_gui, script),
                      cfg["hotkeys"]["history"], "speaktype-history"),
         "history_alt": (os.path.join(bindir, "speaktype-history.sh"),
@@ -2288,6 +2293,29 @@ def install(cfg, quiet=False):
                                             "vocotype-history-alt")):
             _gset(f"{KB_SCHEMA}:{path}", "binding", "''")
             retired.append(f"{slug} ({old})")
+
+    if bare:
+        # Right Alt etc.: no GNOME binding; run the passive grabber instead.
+        rec_path = f"{KBASE}speaktype-record/"
+        if rec_path in listing:
+            old_b = _gget(f"{KB_SCHEMA}:{rec_path}", "binding").strip("'")
+            if old_b:
+                _gset(f"{KB_SCHEMA}:{rec_path}", "binding", "''")
+                retired.append(f"speaktype-record ({old_b})")
+        wpath = _wrapper(os.path.join(bindir, "speaktype-altwatch.sh"), "altwatch",
+                         _python_with(["tkinter"]), script)
+        _write_altwatch_autostart(wpath)
+        if not _altwatch_alive():
+            _stop_altwatch()
+            subprocess.Popen([wpath], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            time.sleep(0.4)
+        if not quiet:
+            print(f"record hotkey {rec_hotkey!r} is a bare modifier -> "
+                  f"passive grabber {wpath} (+ autostart)")
+    else:
+        _remove_altwatch_autostart()
+        _stop_altwatch()
 
     _gset(SCHEMA, "custom-keybindings", "[" + ", ".join(f"'{p}'" for p in listing) + "]")
     if retired and not quiet:
@@ -2481,6 +2509,132 @@ def record_toggle(cfg):
         return _start_recording(cfg, now)
 
 
+def _is_bare_modifier(accel):
+    """True when the accelerator is just a modifier key (e.g. right Alt).
+
+    GNOME custom keybindings silently refuse those, so they need our own
+    passive grabber (altwatch) instead.
+    """
+    tail = re.sub(r"<[^>]+>", "", accel or "").strip()
+    if not tail:
+        return True
+    return tail in {"Alt_L", "Alt_R", "Control_L", "Control_R", "Shift_L",
+                    "Shift_R", "Super_L", "Super_R", "Meta_L", "Meta_R",
+                    "ISO_Level3_Shift", "Caps_Lock", "Hyper_L", "Hyper_R"}
+
+
+def _write_altwatch_autostart(script):
+    os.makedirs(AUTOSTART_DIR, exist_ok=True)
+    with open(AUTOSTART_FILE, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=SpeakType hotkey watcher\n"
+                f"Exec={script}\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n")
+
+
+def _remove_altwatch_autostart():
+    try:
+        os.remove(AUTOSTART_FILE)
+    except Exception:
+        pass
+
+
+def _altwatch_alive():
+    try:
+        pid = int(open(WATCH_PID_FILE).read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"altwatch" in f.read()
+    except Exception:
+        return False
+
+
+def _stop_altwatch():
+    try:
+        os.kill(int(open(WATCH_PID_FILE).read().strip()), 15)
+    except Exception:
+        pass
+    try:
+        os.remove(WATCH_PID_FILE)
+    except Exception:
+        pass
+
+
+def altwatch(cfg):
+    """Persistent passive grab of a bare-modifier hotkey (e.g. right Alt).
+
+    Modifier-only accelerators can't be registered as GNOME custom keybindings,
+    so we grab the key on the root window ourselves and toggle from here.
+    Pressing the key just fires `record`; the real debounce lives in
+    record_toggle, so holding the key does not double-trigger.
+    """
+    import ctypes
+    import ctypes.util
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        _log("altwatch: wayland — passive key grabs unsupported, hotkey unavailable")
+        return 1
+    if not os.environ.get("DISPLAY"):
+        return 1
+    try:
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    except OSError:
+        _log("altwatch: libX11 not available")
+        return 1
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return 1
+    d = ctypes.c_void_p(dpy)
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    root = x11.XDefaultRootWindow(d)
+    x11.XStringToKeysym.restype = ctypes.c_ulong
+    x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XSetErrorHandler(ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda _d, _e: 0))
+    # The configured key, plus AltGr-style variants of the right Alt.
+    names = []
+    tail = re.sub(r"<[^>]+>", "", cfg["hotkeys"].get("record", "") or "").strip() or "Alt_R"
+    for n in (tail, "Alt_R", "ISO_Level3_Shift", "Meta_R"):
+        if n not in names:
+            names.append(n)
+    keycodes = []
+    for n in names:
+        ks = x11.XStringToKeysym(n.encode())
+        kc = int(x11.XKeysymToKeycode(d, ks)) if ks else 0
+        if kc and kc not in keycodes:
+            keycodes.append(kc)
+    if not keycodes:
+        _log("altwatch: no keycode for " + tail)
+        return 1
+    AnyModifier, Async = 1 << 15, 1
+    x11.XGrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint,
+                             ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    x11.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+    for kc in keycodes:
+        x11.XGrabKey(d, kc, AnyModifier, root, 1, Async, Async)
+    x11.XSync(d, 0)
+    open(WATCH_PID_FILE, "w").write(str(os.getpid()))
+    x11.XPending.argtypes = [ctypes.c_void_p]
+    x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    ev = ctypes.create_string_buffer(192)  # sizeof(XEvent)
+    _log(f"altwatch: armed {names!r} keycodes={keycodes}")
+    try:
+        while True:
+            if x11.XPending(d):
+                x11.XNextEvent(d, ctypes.byref(ev))
+                etype = ctypes.cast(ev, ctypes.POINTER(ctypes.c_int))[0] & 0x7F
+                if etype == 2:  # KeyPress (mask against core events)
+                    _log("altwatch: hotkey pressed")
+                    subprocess.Popen([sys.executable, os.path.abspath(__file__), "record"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                time.sleep(0.05)
+    finally:
+        for kc in keycodes:
+            x11.XUngrabKey(d, kc, AnyModifier, root)
+        x11.XCloseDisplay(d)
+
+
 def escwait(cfg):
     """Grab Esc system-wide while a recording is in progress (X11, no deps).
 
@@ -2613,6 +2767,7 @@ def main(argv=None):
     sub.add_parser("stop", help="stop the current recording (idempotent)")
     sub.add_parser("cancel", help="discard the current recording (no ASR/paste)")
     sub.add_parser("escwait", help="internal: grab Esc while recording")
+    sub.add_parser("altwatch", help="internal: persistent grab of a bare-modifier hotkey")
     sub.add_parser("overlay", help="recording overlay window")
     sub.add_parser("history", help="history viewer")
     sub.add_parser("settings", help="settings window")
@@ -2640,6 +2795,8 @@ def main(argv=None):
         return cancel_recording(cfg, int(time.time() * 1000))
     if args.cmd == "escwait":
         return escwait(cfg)
+    if args.cmd == "altwatch":
+        return altwatch(cfg)
     if args.cmd == "overlay":
         return run_overlay(cfg) or 0
     if args.cmd in ("history", "settings"):
