@@ -25,6 +25,7 @@ import argparse
 import array
 import base64
 import json
+import math
 import os
 import re
 import socket
@@ -47,6 +48,7 @@ DATA_DIR = os.environ.get("XDG_DATA_HOME", _home(".local", "share"))
 CONFIG_FILE = os.path.join(CONFIG_DIR, APP, "settings.json")
 HIST_DIR = os.path.join(DATA_DIR, APP)
 HIST_FILE = os.path.join(HIST_DIR, "history.tsv")
+CORR_FILE = os.path.join(CONFIG_DIR, APP, "corrections.json")
 DELETED_FILE = os.path.join(HIST_DIR, "deleted.tsv")   # tombstones, so sync won't resurrect
 SYNC_STATE = os.path.join(HIST_DIR, "sync.json")
 LAST_FILE = os.path.join(HIST_DIR, "last.txt")
@@ -55,11 +57,18 @@ CRED_FILE = os.path.join(CONFIG_DIR, APP, "github.json")  # 0600, token lives he
 RUN_DIR = "/tmp"
 STATE_FILE = os.path.join(RUN_DIR, f"{APP}-rec.state")
 WAV_FILE = os.path.join(RUN_DIR, f"{APP}-rec.wav")
+# The recorder writes here first.  Only a fully-flushed, header-valid WAV is
+# atomically published to WAV_FILE.  A half-written WAV carries a placeholder
+# data size (0xFFFFFFFF ≈ 2.1e9 frames); a consumer doing `'h' * nframes` on it
+# tries to allocate ~19 GB and gets OOM-killed — which cascades into a systemd
+# scope kill that takes down the Hermes gateway living in the same scope.
+WAV_TMP_FILE = os.path.join(RUN_DIR, f"{APP}-rec.wav.recording")
 PID_FILE = os.path.join(RUN_DIR, f"{APP}-rec.pid")
 START_FILE = os.path.join(RUN_DIR, f"{APP}-rec.start")
 PROG_FILE = os.path.join(RUN_DIR, f"{APP}-rec.progress")
 TARGET_FILE = os.path.join(RUN_DIR, f"{APP}-rec.target")
 WATCH_PID_FILE = os.path.join(RUN_DIR, f"{APP}-watch.pid")
+PASTED_FILE = os.path.join(RUN_DIR, f"{APP}-pasted.txt")
 AUTOSTART_DIR = os.environ.get("XDG_CONFIG_HOME", _home(".config")) + "/autostart"
 AUTOSTART_FILE = os.path.join(AUTOSTART_DIR, f"{APP}-altwatch.desktop")
 STOP_FILE = os.path.join(RUN_DIR, f"{APP}-rec.stopped")   # cooldown after a stop
@@ -68,6 +77,7 @@ ESC_PID_FILE = os.path.join(RUN_DIR, f"{APP}-rec.esc.pid")
 LOCK_FILE = os.path.join(RUN_DIR, f"{APP}-rec.lock")
 CALLS_LOG = os.path.join(RUN_DIR, f"{APP}-calls.log")
 MAIN_LOG = os.path.join(RUN_DIR, f"{APP}.log")
+RECORDER_LOG = os.path.join(RUN_DIR, f"{APP}-recorder.log")  # pw-record/arecord stderr
 
 DEBOUNCE_MS = 1200      # swallow key auto-repeat
 STOP_COOLDOWN_MS = 1200  # after a stop, ignore a "start" this soon (a repeat of the
@@ -114,6 +124,11 @@ DEFAULT_CONFIG = {
     "asr": {
         "socket": "/run/user/1000/vocotype-fcitx5.sock",
         "sample_rate": 16000,
+        "device": "",                        # "" = PipeWire default; e.g. "plughw:0,0" pins an ALSA card
+    },
+    "learn": {
+        "enabled": True,                   # learn your manual fixes from the clipboard
+        "watch_secs": 600,                 # how long to watch after each paste
     },
     "paste": {
         "keep_clipboard": True,            # do NOT restore old clipboard after paste
@@ -218,6 +233,8 @@ _STR = {
     "st_ok_sub":     {"zh": "文字已粘贴到当前窗口", "en": "Pasted into the focused window"},
     "st_noise":      {"zh": "环境噪音，已忽略", "en": "Background noise — ignored"},
     "st_noise_sub":  {"zh": "没检测到清晰语音，这次没有粘贴", "en": "No clear speech detected, nothing pasted"},
+    "st_silent":     {"zh": "没检测到声音，未粘贴", "en": "No audio detected — nothing pasted"},
+    "st_silent_sub": {"zh": "麦克风没有输入信号，请检查连接/静音/输入源", "en": "No signal from the mic — check connection / mute / input source"},
     "st_empty":      {"zh": "未识别到语音", "en": "No speech recognized"},
     "st_empty_sub":  {"zh": "这次没有粘贴，请再说一次", "en": "Nothing pasted — try again"},
     "st_error":      {"zh": "识别失败", "en": "Recognition failed"},
@@ -288,6 +305,17 @@ _STR = {
     "s_cancel":      {"zh": "取消", "en": "Cancel"},
     "s_saved":       {"zh": "已保存。快捷键需点「应用快捷键」生效。", "en": "Saved. Click 'Apply hotkeys' to register shortcuts."},
     "s_asr":         {"zh": "语音引擎（VoCoType socket）", "en": "ASR engine (VoCoType socket)"},
+    "s_mic":         {"zh": "麦克风输入设备", "en": "Mic input device"},
+    "s_vocab":       {"zh": "用词纠正（自动学习）", "en": "Word corrections (auto-learned)"},
+    "s_vocab_hint":  {"zh": "改完文字后全选复制一下，我就会记住 错词 → 对词",
+                      "en": "Edit the pasted text, select-all and copy: I learn wrong -> right"},
+    "s_vocab_del":   {"zh": "删除选中", "en": "Delete selected"},
+    "s_vocab_clear": {"zh": "清空全部", "en": "Clear all"},
+    "s_vocab_empty": {"zh": "（还没有学到任何纠正）", "en": "(nothing learned yet)"},
+    "s_vocab_deleted": {"zh": "已删除", "en": "Deleted"},
+    "s_vocab_cleared": {"zh": "词汇表已清空", "en": "Vocabulary cleared"},
+    "s_mic_default": {"zh": "跟随系统默认（PipeWire）", "en": "System default (PipeWire)"},
+    "s_mic_hint":    {"zh": "某个麦没声音时在这里固定到一张声卡", "en": "Pin a specific card when the default source is silent"},
     # misc
     "noise_skip":    {"zh": "识别到疑似噪音，不粘贴", "en": "noise-like input, not pasted"},
 }
@@ -328,9 +356,300 @@ def _sock_call(cfg, obj, timeout=10):
     return json.loads(line) if line.strip() else {}
 
 
+def list_capture_devices():
+    """ALSA capture devices as [(label, plughw id)] for the settings combo."""
+    out = []
+    try:
+        r = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=5)
+        for m in re.finditer(r"card (\d+): (.+?) \[(.+?)\], device (\d+): (.+?) \[(.+?)\]",
+                             r.stdout):
+            card, _cs, cname, dev, _ds, dname = m.groups()
+            out.append((f"card {card} {cname} · {dname}", f"plughw:{card},{dev}"))
+    except Exception as e:
+        _log(f"list_capture_devices failed: {e}")
+    return out
+
+
+def _recorder_cmd(cfg):
+    """pw-record on the PipeWire default, or arecord on a pinned ALSA device.
+
+    Always record to WAV_TMP_FILE, never WAV_FILE: an in-progress recording has
+    a placeholder WAV header that must not be exposed at the stable path that
+    other tools (and the agent) read.  See _publish_wav().
+    """
+    rate = str(cfg["asr"]["sample_rate"])
+    dev = (cfg["asr"].get("device") or "").strip()
+    if dev.startswith(("plughw:", "hw:")):
+        # Explicit ALSA card (rare: only when PipeWire is not taking over ALSA).
+        return ["arecord", "-D", dev, "-f", "S16_LE", "-r", rate, "-c", "1", WAV_TMP_FILE]
+    if dev:
+        # A PipeWire source node name/serial — pin the capture to that mic.
+        return ["pw-record", "--target", dev, "--channels", "1", "--rate", rate,
+                "--format", "s16", WAV_TMP_FILE]
+    return ["pw-record", "--channels", "1", "--rate", rate, "--format", "s16", WAV_TMP_FILE]
+
+
+def _wav_frame_count_safe(path):
+    """Return (ok, frames, rate) parsed from the raw WAV header.
+
+    Validates the 'data' chunk size against the real file size on disk.  An
+    un-finalized recording has a placeholder data size of 0xFFFFFFFF, which
+    would otherwise decode to ~2.1e9 frames.  Refusing that value is what stops
+    downstream `'h' * nframes` analysis from allocating ~19 GB and triggering
+    an OOM kill.
+    """
+    import struct as _struct
+    try:
+        fsize = os.path.getsize(path)
+        if fsize < 44:
+            return False, 0, 0
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+            if len(head) < 12 or head[0:4] != b"RIFF" or head[8:12] != b"WAVE":
+                return False, 0, 0
+            frames = ch = width = rate = 0
+            pos = 12
+            while pos + 8 <= fsize:
+                fh.seek(pos)
+                cid = fh.read(4)
+                csz_b = fh.read(4)
+                if len(csz_b) < 4:
+                    break
+                csz = _struct.unpack("<I", csz_b)[0]
+                data_off = pos + 8
+                if cid == b"fmt " and csz >= 16:
+                    fmt = fh.read(min(csz, 40))
+                    ch = _struct.unpack("<H", fmt[2:4])[0]
+                    rate = _struct.unpack("<I", fmt[4:8])[0]
+                    # fmt layout: audioFmt(2) channels(2) rate(4) byteRate(4)
+                    #             blockAlign(2) bitsPerSample(2)
+                    # blockAlign == bytes per sample frame == wave.sampwidth.
+                    width = _struct.unpack("<H", fmt[12:14])[0] or (
+                        _struct.unpack("<H", fmt[14:16])[0] // 8)
+                elif cid == b"data":
+                    if csz == 0xFFFFFFFF or csz > fsize - data_off:
+                        return False, 0, 0          # placeholder / half-written
+                    frames = csz // max(1, ch * width)
+                    break
+                pos = data_off + csz + (csz & 1)     # RIFF chunks are word-aligned
+            if not frames or not ch or not width or not rate:
+                return False, 0, 0
+            return True, frames, rate
+    except Exception:
+        return False, 0, 0
+
+
+def _wait_pid_gone(pid, timeout=5.0):
+    """Block until a recorder process has actually exited (header finalized)."""
+    if not pid:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+
+
+def _publish_wav(timeout=3.0):
+    """Validate WAV_TMP_FILE then atomically publish it as WAV_FILE.
+
+    Returns the frame count on success, 0 on failure.  os.replace() is atomic,
+    so a reader at the stable path sees either the old complete file or the new
+    complete file — never a half-written header.
+    """
+    ok, frames, _rate = False, 0, 0
+    deadline = time.monotonic() + timeout
+    while True:
+        ok, frames, _rate = _wav_frame_count_safe(WAV_TMP_FILE)
+        if ok or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if not ok:
+        _log("publish: WAV header invalid/unfinalized, refusing to publish")
+        return 0
+    try:
+        os.replace(WAV_TMP_FILE, WAV_FILE)
+    except OSError as e:
+        _log(f"publish: os.replace failed: {e}")
+        return 0
+    _log(f"publish: ok ({frames} frames)")
+    return frames
+
+
+def _agc_wav(src, dst, target_peak=8000):
+    """Prepare a 16-bit mono WAV for ASR.
+
+    1) High-pass to remove DC drift/rumble.
+    2) Trim leading/trailing silence (VAD) so late/early speech isn't drowned
+       by long silent stretches — a top cause of '啦啦啦'/'啊' hallucinations.
+    3) Rescale so peaks sit at a healthy level (never clipped).
+    Returns dst on success, src on failure.
+    """
+    try:
+        with wave.open(src, "rb") as w:
+            rate, ch, sw, n = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()
+            raw = w.readframes(n)
+        if sw != 2 or ch != 1 or not raw:
+            return src
+        data = array.array("h")
+        data.frombytes(raw)
+        N = len(data)
+        if N < rate // 2:  # <0.5s, nothing to do
+            return src
+
+        # --- 1) DC removal (one-pole high-pass, ~80 Hz @ 16k) ---
+        alpha = 0.96
+        px = py = 0
+        hp = array.array("h", [0]) * N
+        peak = 0
+        for i, x in enumerate(data):
+            y = alpha * (py + x - px)
+            px, py = x, y
+            yc = int(max(-32767, min(32767, y)))
+            hp[i] = yc
+            a = -yc if yc < 0 else yc
+            if a > peak:
+                peak = a
+        if peak == 0:
+            return src
+
+        # --- 2) VAD: frame RMS, find speech span ---
+        frame = max(1, int(rate * 0.02))  # 20 ms
+        rms = []
+        for i in range(0, N, frame):
+            seg = hp[i:i + frame]
+            if not seg:
+                break
+            rms.append(math.sqrt(sum(v * v for v in seg) / len(seg)))
+        if not rms:
+            return src
+        rms_sorted = sorted(rms)
+        # noise floor = 20th percentile; threshold = max(floor*3, 12% of peak rms)
+        floor = rms_sorted[int(len(rms_sorted) * 0.2)]
+        thr = max(floor * 3.0, rms_sorted[-1] * 0.12)
+        voiced = [i for i, v in enumerate(rms) if v >= thr]
+        changed = False
+        if voiced:
+            lo, hi = voiced[0], voiced[-1] + 1
+            # keep 0.15s padding on both sides
+            pad = max(1, int(0.15 / 0.02))
+            lo = max(0, lo - pad)
+            hi = min(len(rms), hi + pad)
+            s0, s1 = lo * frame, min(N, hi * frame)
+            if s1 - s0 >= rate // 4 and (s0 > 0 or s1 < N):  # trim >=0.25s total
+                hp = hp[s0:s1]
+                changed = True
+                peak = max((abs(v) for v in hp), default=0) or peak
+
+        # --- 3) level normalization ---
+        clipped_orig = sum(1 for v in data if abs(v) >= 32000) * 100.0 / N > 0.05
+        if not changed and not clipped_orig and 2500 <= peak <= 16000:
+            return src  # already healthy, no need to touch
+        if peak:
+            scale = target_peak / peak
+            # Quiet mics (e.g. a USB mic with low hardware gain) peak around
+            # 500-1500.  Capping at 3x left them at ~2000, far below the level
+            # Paraformer expects, causing repeated/garbled output.  Allow up to
+            # 12x, but never amplify true near-silence (guarded by _reject_silence
+            # upstream, and by the absolute peak floor here).
+            max_gain = 12.0 if peak >= SILENCE_PEAK else 3.0
+            if scale > max_gain:
+                scale = max_gain
+            for i in range(len(hp)):
+                v = int(hp[i] * scale)
+                hp[i] = max(-32767, min(32767, v))
+        with wave.open(dst, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(hp.tobytes())
+        return dst
+    except Exception as e:
+        try:
+            _log(f"agc: {e}")
+        except Exception:
+            pass
+        return src
+
+
+class SilentAudio(Exception):
+    """Raised when a recording has no real audio — must never reach ASR.
+
+    Feeding a dead-mic / silent WAV to Paraformer reliably produces hallucinated
+    filler ('啦啦啦', '啊啊啊', 'hello hello').  Silence is an input condition,
+    not speech, so we reject it here and tell the user instead of pasting junk.
+    """
+    def __init__(self, detail=""):
+        self.detail = detail
+        super().__init__(detail)
+
+
+def _wav_levels(wav):
+    """Return (peak, rms, voiced_ratio) for a 16-bit mono WAV.
+
+    voiced_ratio = fraction of 20 ms frames whose peak exceeds VOICE_ABS.
+    Used to tell genuine speech apart from a dead mic / empty source before
+    the clip is handed to the recognizer.
+    """
+    try:
+        with wave.open(wav, "rb") as w:
+            rate, ch, sw, n = (w.getframerate(), w.getnchannels(),
+                               w.getsampwidth(), w.getnframes())
+            raw = w.readframes(n)
+        if sw != 2 or ch != 1 or not raw:
+            return None
+        data = array.array("h")
+        data.frombytes(raw)
+        if not len(data):
+            return 0.0, 0.0, 0.0
+        peak = max(abs(min(data)), abs(max(data)))
+        rms = math.sqrt(sum(v * v for v in data) / len(data))
+        frame = max(1, int(rate * 0.02))
+        voiced = total = 0
+        for i in range(0, len(data), frame):
+            seg = data[i:i + frame]
+            if not seg:
+                continue
+            total += 1
+            if max(abs(min(seg)), abs(max(seg))) >= VOICE_ABS:
+                voiced += 1
+        return float(peak), float(rms), (voiced / total if total else 0.0)
+    except Exception as e:
+        _log(f"levels: {type(e).__name__}: {e}")
+        return None
+
+
+# A live voice at normal mic distance easily clears these.  A silent/dead
+# source sits at peak==0; even a very softly spoken word clears ~500 peak.
+SILENCE_PEAK = 400       # peak below this  -> no usable signal at all
+SILENCE_VOICED = 0.01    # <1% voiced frames -> effectively silence
+VOICE_ABS = 200          # per-frame peak counted as "voiced"
+
+
+def _reject_silence(wav):
+    """Guard the ASR boundary: raise SilentAudio if the clip has no voice."""
+    lvl = _wav_levels(wav)
+    if lvl is None:
+        # Could not inspect the file — let ASR try rather than block a possibly
+        # valid clip; the hallucination guard downstream still applies.
+        return
+    peak, rms, voiced = lvl
+    if peak < SILENCE_PEAK or voiced < SILENCE_VOICED:
+        raise SilentAudio(f"peak={int(peak)} rms={int(rms)} voiced={voiced:.3%}")
+
+
 def transcribe_file(cfg, wav):
     """Send the finished wav to the engine, return raw text."""
-    r = _sock_call(cfg, {"type": "transcribe", "audio_path": wav,
+    # REJECT SILENCE FIRST.  This is the root fix: a dead mic or empty PipeWire
+    # source produces an all-zero WAV that passes the header check; without
+    # this guard it reaches Paraformer and comes back as '啦啦啦'/'啊啊啊'.
+    _reject_silence(wav)
+    # Normalize level before ASR: clipped or near-silent audio triggers hallucinations.
+    agc_path = wav + ".agc.wav"
+    feed = _agc_wav(wav, agc_path)
+    r = _sock_call(cfg, {"type": "transcribe", "audio_path": feed,
                          "session_id": "speaktype"}, timeout=120)
     return (r.get("raw_text") or "").strip()
 
@@ -363,12 +682,40 @@ def engine_alive(cfg):
 
 
 def is_noise(text):
-    """Noise guard: no CJK and very few unique chars (ASR noise like 'the the')."""
+    """Reject ASR hallucinations that carry no real information.
+
+    Two families:
+      1. silence/music babble with no CJK and few unique chars ('the the the');
+      2. single-syllable CJK loops produced by Paraformer on a dead mic:
+         '啦啦啦', '啊啊啊', '啦啦啦啦啦', '嗯嗯嗯', even '啊啊，啦啦啦哦'.
+    The old version returned False for ANY CJK text, so every one of those
+    hallucinations was pasted straight into the user's document.
+    """
     if not text:
         return True
-    if re.search(r"[一-鿿]", text):
+    # strip punctuation/space to inspect the informational core
+    core = "".join(ch for ch in text
+                   if not ch.isspace() and ch not in "，。！？,.!?、；：~…—-")
+    if not core:
+        return True
+
+    # (2) CJK hallucination: very few distinct chars, heavily repeated.
+    cjk = [ch for ch in core if re.match(r"[一-鿿]", ch)]
+    if cjk:
+        uniq = set(cjk)
+        # Repeated single-syllable FILLER chars.  A dead mic makes Paraformer
+        # loop on 啊/啦/嗯/哦/额.  Use an explicit filler set so real short
+        # answers like 谢谢/好的/是是 are not mistaken for noise.
+        FILLER = set("啦啊嗯哦额呃呣嘛呀吧")
+        if uniq and uniq <= FILLER and len(cjk) >= 2:
+            return True
+        short_vocab = set(ch for ch in core if not ch.isspace())
+        if short_vocab and short_vocab <= FILLER and len(core) >= 4:
+            return True
         return False
-    uniq = set(ch for ch in text if not ch.isspace() and ch not in "，。！？,.!?")
+
+    # (1) no CJK: few unique chars => noise ('the the the', 'hello hello')
+    uniq = set(ch for ch in core)
     return len(uniq) < 5
 
 
@@ -395,10 +742,16 @@ def _chat_url(cfg):
 
 def llm_polish_one(cfg, text):
     import urllib.request
+    sys_prompt = POLISH_PROMPT.get(cfg.get("language", "zh"), POLISH_PROMPT["zh"])
+    pairs = corrections_load()
+    if pairs:
+        vocab = "；".join(f"{p['wrong']}→{p['right']}" for p in pairs[:30])
+        sys_prompt += ("\n用户纠正过的词表（请按这些写法输出）：" + vocab if cfg.get("language") == "zh"
+                       else "\nUser-corrected vocabulary (spell them exactly this way): " + vocab)
     payload = {
         "model": cfg["llm"]["model"],
         "messages": [
-            {"role": "system", "content": POLISH_PROMPT.get(cfg.get("language", "zh"), POLISH_PROMPT["zh"])},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": text},
         ],
         "temperature": cfg["llm"].get("temperature", 0),
@@ -568,6 +921,169 @@ def clip_write(data):
         return False
     except Exception:
         return False
+
+
+# ----------------------------------------------------------------------------
+# Personal vocabulary: learn the words the ASR keeps getting wrong
+# ----------------------------------------------------------------------------
+
+def corrections_load():
+    """All learned (wrong -> right) pairs, most used first."""
+    try:
+        with open(CORR_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        pairs = data.get("pairs", []) if isinstance(data, dict) else data
+        return [p for p in pairs if p.get("wrong") and p.get("right")]
+    except Exception:
+        return []
+
+
+def corrections_save(pairs):
+    try:
+        os.makedirs(os.path.dirname(CORR_FILE), exist_ok=True)
+        with open(CORR_FILE, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "pairs": pairs}, f, ensure_ascii=False, indent=2)
+        os.chmod(CORR_FILE, 0o600)
+    except Exception as e:
+        _log(f"corrections_save failed: {e}")
+
+
+def correction_add(wrong, right):
+    """Store one pair; identical wrong string just bumps its counter."""
+    pairs = corrections_load()
+    for p in pairs:
+        if p["wrong"] == wrong:
+            p["right"] = right
+            p["count"] = int(p.get("count", 1)) + 1
+            p["last"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            break
+    else:
+        pairs.append({"wrong": wrong, "right": right, "count": 1,
+                      "last": time.strftime("%Y-%m-%d %H:%M:%S")})
+    corrections_save(pairs)
+    return pairs
+
+
+def correction_remove(wrong):
+    corrections_save([p for p in corrections_load() if p["wrong"] != wrong])
+
+
+def apply_corrections(text):
+    """Longest-first replacement so overlapping wrongs don't fight."""
+    if not text:
+        return text
+    pairs = sorted(corrections_load(), key=lambda p: -len(p["wrong"]))
+    out = text
+    for p in pairs:
+        if p["wrong"] in out:
+            out = out.replace(p["wrong"], p["right"])
+    return out
+
+
+def learn_from_correction(orig, edited):
+    """Diff the pasted text against the user's fixed version -> word pairs."""
+    import difflib
+    if not orig or not edited or orig == edited:
+        return []
+    sm = difflib.SequenceMatcher(None, orig, edited)
+    if sm.ratio() < 0.5:          # not the same sentence: ignore
+        return []
+    def cjk(ch):
+        return bool(ch) and bool(re.match(r"[\u4e00-\u9fff]", ch))
+
+    got = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace":
+            continue
+        # A single-character swap is almost always one word misheard: widen the
+        # window to the neighbouring ideographs so we learn 光明->光面, not 明->面
+        # (a bare character swap would corrupt unrelated words later).
+        if (i2 - i1) == 1 and (j2 - j1) == 1:
+            while i1 > 0 and j1 > 0 and (i1 - 0) and cjk(orig[i1 - 1]) and cjk(edited[j1 - 1]) \
+                    and (i2 - i1) < 3:
+                i1 -= 1
+                j1 -= 1
+            while i2 < len(orig) and j2 < len(edited) and cjk(orig[i2]) and cjk(edited[j2]) \
+                    and (i2 - i1) < 3:
+                i2 += 1
+                j2 += 1
+        a = orig[i1:i2].strip()
+        b = edited[j1:j2].strip()
+        if not a or not b or a == b:
+            continue
+        if len(a) > 12 or len(b) > 16:      # whole-sentence rewrites: no
+            continue
+        # skip punctuation-only tweaks: identical after dropping non-word chars
+        strip = lambda t: re.sub(r"[^\w\u4e00-\u9fff]", "", t)
+        if strip(a) == strip(b):
+            continue
+        if not strip(a) or not strip(b):
+            continue
+        correction_add(a, b)
+        got.append((a, b))
+    return got
+
+
+def learnwatch(cfg):
+    """Watch the clipboard after a paste; learn whatever the user fixed.
+
+    Exits as soon as a newer paste happens (its own watcher takes over), when
+    the user copies something unrelated, or after learn.watch_secs.
+    """
+    try:
+        base = open(PASTED_FILE, encoding="utf-8").read()
+    except Exception:
+        return 0
+    if not base.strip():
+        return 0
+    try:
+        stamp = os.path.getmtime(PASTED_FILE)
+    except Exception:
+        return 0
+    last = clip_read().decode("utf-8", "replace")
+    end = time.time() + float(cfg.get("learn", {}).get("watch_secs", 600))
+    _log(f"learnwatch: watching {len(base)} chars for edits")
+    while time.time() < end:
+        time.sleep(0.6)
+        try:
+            if os.path.getmtime(PASTED_FILE) != stamp:   # newer paste, stand down
+                _log("learnwatch: superseded by a newer paste")
+                return 0
+        except Exception:
+            return 0
+        cur = clip_read().decode("utf-8", "replace")
+        if not cur or cur == last or cur == base:
+            continue
+        last = cur
+        pairs = learn_from_correction(base, cur)
+        if pairs:
+            _log(f"learnwatch: learned {pairs}")
+            msg = "；".join(f"{a} → {b}" for a, b in pairs[:3])
+            _notify(("已记住修改：" + msg) if cfg.get("language") == "zh"
+                    else ("Learned: " + msg))
+            return 0
+        _log(f"learnwatch: clipboard changed but too different ({len(cur)} chars)")
+    return 0
+
+
+def cmd_learn(cfg, quiet=False):
+    """Explicit one-shot: clipboard is my corrected version of the last paste."""
+    try:
+        base = open(PASTED_FILE, encoding="utf-8").read()
+    except Exception:
+        if not quiet:
+            print("没有可对照的上一条粘贴记录")
+        return 1
+    cur = clip_read().decode("utf-8", "replace")
+    if not cur or cur == base:
+        if not quiet:
+            print("剪贴板里没有修改后的文本")
+        return 1
+    pairs = learn_from_correction(base, cur)
+    if not quiet:
+        print("学到：" + "；".join(f"{a} → {b}" for a, b in pairs) if pairs
+              else "没找到词级差异")
+    return 0 if pairs else 1
 
 
 def type_text(text, cfg):
@@ -1035,13 +1551,16 @@ def run_overlay(cfg):
             return True
 
     def paint_recording():
-        dur = os.path.getsize(WAV_FILE) / (cfg["asr"]["sample_rate"] * 2) if os.path.exists(WAV_FILE) else 0
+        # VU meter / timer follow the live temp file while recording; WAV_FILE
+        # only holds the finalized previous take.
+        live = WAV_TMP_FILE if os.path.exists(WAV_TMP_FILE) else WAV_FILE
+        dur = os.path.getsize(live) / (cfg["asr"]["sample_rate"] * 2) if os.path.exists(live) else 0
         m, s = divmod(int(dur), 60)
         timer.config(text=f"{m:02d}:{s:02d}", fg=COL_RED)
         title.config(text=T("rec_title", key=key), fg=COL_FG)
         blink = (int(time.time() * 2) % 2) == 0
         dot.config(fg=COL_RED if blink else "#5a2020")
-        lvl = mic_level(WAV_FILE)
+        lvl = mic_level(live)
         canvas.coords(bar, 0, 0, max(4, int(level_w * lvl)), 20)
         canvas.itemconfig(bar, fill=COL_GRN if lvl < .6 else (COL_YEL if lvl < .85 else COL_RED))
 
@@ -1073,6 +1592,9 @@ def run_overlay(cfg):
             elif code == "noise":
                 title.config(text=T("st_noise"), fg=COL_YEL)
                 sub.config(text=T("st_noise_sub"))
+            elif code == "silent":
+                title.config(text=T("st_silent"), fg=COL_YEL)
+                sub.config(text=T("st_silent_sub"))
             elif code == "empty":
                 title.config(text=T("st_empty"), fg=COL_YEL)
                 sub.config(text=T("st_empty_sub"))
@@ -2050,12 +2572,80 @@ def build_settings_page(cfg, win, nb):
     r[0] += 1
 
     # ---------------- ASR ----------------
+    # ---------------- Word corrections (learned vocabulary) ----------------
+    sect(T("s_vocab"))
+    vocab_box = Gtk.ListBox()
+    vocab_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+    vocab_sw = Gtk.ScrolledWindow()
+    vocab_sw.set_size_request(-1, 110)
+    vocab_sw.add(vocab_box)
+    grid.attach(vocab_sw, 1, r[0], 2, 1)
+    r[0] += 1
+    vocab_hint = Gtk.Label(label=T("s_vocab_hint"))
+    vocab_hint.set_xalign(0)
+    vocab_hint.get_style_context().add_class("hint")
+    grid.attach(vocab_hint, 1, r[0], 2, 1)
+    r[0] += 1
+
+    def vocab_reload():
+        for child in vocab_box.get_children():
+            vocab_box.remove(child)
+        pairs = corrections_load()
+        if not pairs:
+            row_ = Gtk.ListBoxRow()
+            row_.add(Gtk.Label(label=T("s_vocab_empty")))
+            vocab_box.add(row_)
+        for p_ in pairs[-40:][::-1]:
+            row_ = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label=f"{p_['wrong']} → {p_['right']}  ×{p_.get('count', 1)}")
+            lbl.set_xalign(0)
+            row_.add(lbl)
+            row_.wrong = p_["wrong"]
+            vocab_box.add(row_)
+        vocab_box.show_all()
+    vocab_reload()
+
+    def vocab_del(*_):
+        row_ = vocab_box.get_selected_row()
+        wrong = getattr(row_, "wrong", None) if row_ else None
+        if not wrong:
+            return
+        correction_remove(wrong)
+        vocab_reload()
+        msg.set_text(T("s_vocab_deleted") + "：" + wrong)
+
+    def vocab_clear(*_):
+        corrections_save([])
+        vocab_reload()
+        msg.set_text(T("s_vocab_cleared"))
+
+    vocab_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    vdel = Gtk.Button(label=T("s_vocab_del"))
+    vclr = Gtk.Button(label=T("s_vocab_clear"))
+    vdel.connect("clicked", vocab_del)
+    vclr.connect("clicked", vocab_clear)
+    vocab_btns.pack_start(vdel, False, False, 0)
+    vocab_btns.pack_start(vclr, False, False, 0)
+    grid.attach(vocab_btns, 1, r[0], 1, 1)
+    r[0] += 1
+
     sect(T("s_asr"))
     sock_e = Gtk.Entry()
     sock_e.set_text(cfg["asr"].get("socket", ""))
     sock_e.set_width_chars(48)
     sock_e.get_style_context().add_class("sock")
     row("socket", sock_e)
+
+    mic_combo = Gtk.ComboBoxText()
+    mic_combo.append("", T("s_mic_default"))
+    for label, dev in list_capture_devices():
+        mic_combo.append(dev, label)
+    cur_dev = (cfg["asr"].get("device") or "").strip()
+    mic_combo.set_active_id(cur_dev)
+    if cur_dev and mic_combo.get_active_id() is None:
+        mic_combo.append(cur_dev, cur_dev)
+        mic_combo.set_active_id(cur_dev)
+    row(T("s_mic"), mic_combo, T("s_mic_hint"))
 
     # ---------------- footer ----------------
     foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -2094,6 +2684,7 @@ def build_settings_page(cfg, win, nb):
         if typed_key and "\u2026" not in typed_key:
             new["llm"]["api_key"] = typed_key
         new["asr"]["socket"] = sock_e.get_text().strip()
+        new["asr"]["device"] = (mic_combo.get_active_id() or "").strip()
         old_sync = new.get("sync") or {}
         new["sync"] = {
             "enabled": sync_on.get_active(),
@@ -2389,16 +2980,16 @@ def _start_recording(cfg, now):
         return 0
     open(START_FILE, "w").write(str(now))
     open(STATE_FILE, "w").close()
-    for p in (WAV_FILE, PROG_FILE, STOP_FILE):
+    for p in (WAV_FILE, WAV_TMP_FILE, PROG_FILE, STOP_FILE):
         try:
             os.remove(p)
         except Exception:
             pass
     _save_target()            # focus window + app class, for the paste later
-    proc = subprocess.Popen(
-        ["pw-record", "--channels", "1", "--rate", str(cfg["asr"]["sample_rate"]),
-         "--format", "s16", WAV_FILE],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Keep the recorder's stderr: a dead --target prints a clear PulseAudio
+    # error that used to vanish into DEVNULL, hiding the real cause for days.
+    rec_log = open(RECORDER_LOG, "a")
+    proc = subprocess.Popen(_recorder_cmd(cfg), stdout=rec_log, stderr=rec_log)
     open(PID_FILE, "w").write(str(proc.pid))
     _notify("🎤 录音中，按 F9 / Esc 结束" if cfg["language"] == "zh"
             else "🎤 Recording — F9 / Esc to stop")
@@ -2440,7 +3031,7 @@ def cancel_recording(cfg, now, quiet=False):
         except OSError:
             break
         time.sleep(0.05)
-    for f in (WAV_FILE, PROG_FILE):
+    for f in (WAV_FILE, WAV_TMP_FILE, PROG_FILE):
         try:
             os.remove(f)
         except Exception:
@@ -2461,20 +3052,35 @@ def _stop_recording(cfg, now):
     os.remove(STATE_FILE)
     start = _read_ms(START_FILE)
     dur = now - start
+    rec_pid = 0
     if os.path.exists(PID_FILE):
         try:
-            os.kill(int(open(PID_FILE).read().strip()), 2)  # SIGINT -> pw-record flushes
+            rec_pid = int(open(PID_FILE).read().strip())
+            os.kill(rec_pid, 2)  # SIGINT -> recorder flushes & finalizes WAV header
         except Exception:
             pass
+    # The recorder must exit before we read the file: only on a clean exit does
+    # it backfill the RIFF/data sizes. Reading earlier yields a placeholder
+    # ~2.1e9-frame header (the OOM trigger).
+    _wait_pid_gone(rec_pid)
     if dur < 800:
         _notify("录音太短，已忽略" if cfg["language"] == "zh" else "Too short, ignored")
-        for p in (WAV_FILE, PROG_FILE):
+        for p in (WAV_FILE, WAV_TMP_FILE, PROG_FILE):
             try:
                 os.remove(p)
             except Exception:
                 pass
         return 0
-    time.sleep(0.4)
+    # Publish only a header-valid WAV to the stable path other tools read.
+    if not _publish_wav():
+        _notify("录音文件无效，已丢弃" if cfg["language"] == "zh" else "Invalid clip discarded")
+        for p in (WAV_FILE, WAV_TMP_FILE, PROG_FILE):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        result_write("error", 0)
+        return 1
     progress_write("asr")
     _notify("识别中…" if cfg["language"] == "zh" else "Transcribing…")
     open(BUSY_FILE, "w").write(str(os.getpid()))
@@ -2702,6 +3308,14 @@ def escwait(cfg):
 def _process(cfg):
     try:
         raw = transcribe_file(cfg, WAV_FILE)
+    except SilentAudio as e:
+        # No real signal in the clip — do NOT paste anything. Tell the user why.
+        _log(f"silent clip rejected: {e.detail}")
+        print(f"[silent] rejected: {e.detail}", file=sys.stderr)
+        result_write("silent")
+        _notify("没检测到声音输入，未粘贴" if cfg["language"] == "zh"
+                else "No audio detected — nothing pasted")
+        return 0
     except Exception as e:
         result_write("error", 0)
         print(f"transcribe failed: {type(e).__name__}: {e}", file=sys.stderr)
@@ -2715,6 +3329,10 @@ def _process(cfg):
         return 0
     print(f"[raw] {raw}")
     final = polish(cfg, raw, progress_cb=lambda d, t: progress_write("polish", d, t))
+    fixed = apply_corrections(final)
+    if fixed != final:
+        print(f"[vocab] {fixed}")
+    final = fixed
     print(f"[final] {final}")
     if not final:
         result_write("empty")
@@ -2727,6 +3345,15 @@ def _process(cfg):
         try:
             type_text(final, cfg)
             print("[typed]")
+            if cfg.get("learn", {}).get("enabled", True):
+                try:
+                    with open(PASTED_FILE, "w", encoding="utf-8") as f:
+                        f.write(final)
+                    subprocess.Popen([sys.executable, os.path.abspath(__file__), "learnwatch"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+                except Exception as e:
+                    _log(f"learnwatch spawn failed: {e}")
         except Exception as e:
             _log(f"paste failed: {type(e).__name__}: {e}")
             print(f"paste failed: {type(e).__name__}: {e}", file=sys.stderr)
@@ -2744,13 +3371,27 @@ def _process(cfg):
 def cmd_test(cfg, seconds):
     """Record N seconds then transcribe (no paste) — health check."""
     print(f"recording {seconds}s… speak now")
-    p = subprocess.Popen(["pw-record", "--channels", "1", "--rate",
-                          str(cfg["asr"]["sample_rate"]), "--format", "s16", WAV_FILE])
+    rec_log = open(RECORDER_LOG, "a")
+    p = subprocess.Popen(_recorder_cmd(cfg), stdout=rec_log, stderr=rec_log)
     time.sleep(seconds)
     p.send_signal(2)
-    time.sleep(0.5)
+    _wait_pid_gone(p.pid)
+    if not _publish_wav():
+        print("FAIL: recorder produced an invalid WAV header")
+        return 1
+    # report what we actually captured, so a dead mic is obvious in `test`
+    try:
+        lvl = _wav_levels(WAV_FILE)
+        if lvl:
+            print(f"levels: peak={int(lvl[0])} rms={int(lvl[1])} voiced={lvl[2]:.1%}")
+    except Exception:
+        pass
     try:
         raw = transcribe_file(cfg, WAV_FILE)
+    except SilentAudio as e:
+        print(f"SILENT: no usable audio ({e.detail}) — nothing sent to ASR")
+        print("check recorder stderr: " + RECORDER_LOG)
+        return 2
     except Exception as e:
         print(f"FAIL: {type(e).__name__}: {e}")
         return 1
@@ -2766,6 +3407,8 @@ def main(argv=None):
     sub.add_parser("record", help="toggle recording (hotkey entry)")
     sub.add_parser("stop", help="stop the current recording (idempotent)")
     sub.add_parser("cancel", help="discard the current recording (no ASR/paste)")
+    sub.add_parser("learnwatch", help="internal: watch clipboard for user edits after a paste")
+    sub.add_parser("learn", help="learn corrections from the clipboard against the last paste")
     sub.add_parser("escwait", help="internal: grab Esc while recording")
     sub.add_parser("altwatch", help="internal: persistent grab of a bare-modifier hotkey")
     sub.add_parser("overlay", help="recording overlay window")
@@ -2793,6 +3436,10 @@ def main(argv=None):
             return _stop_recording(cfg, int(time.time() * 1000))
     if args.cmd == "cancel":
         return cancel_recording(cfg, int(time.time() * 1000))
+    if args.cmd == "learnwatch":
+        return learnwatch(cfg)
+    if args.cmd == "learn":
+        return cmd_learn(cfg)
     if args.cmd == "escwait":
         return escwait(cfg)
     if args.cmd == "altwatch":
