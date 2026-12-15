@@ -309,6 +309,7 @@ _STR = {
     "s_vocab":       {"zh": "用词纠正（自动学习）", "en": "Word corrections (auto-learned)"},
     "s_vocab_hint":  {"zh": "改完文字后全选复制一下，我就会记住 错词 → 对词",
                       "en": "Edit the pasted text, select-all and copy: I learn wrong -> right"},
+    "s_vocab_toggle": {"zh": "启用/停用", "en": "Enable/Disable"},
     "s_vocab_del":   {"zh": "删除选中", "en": "Delete selected"},
     "s_vocab_clear": {"zh": "清空全部", "en": "Clear all"},
     "s_vocab_empty": {"zh": "（还没有学到任何纠正）", "en": "(nothing learned yet)"},
@@ -743,9 +744,11 @@ def _chat_url(cfg):
 def llm_polish_one(cfg, text):
     import urllib.request
     sys_prompt = POLISH_PROMPT.get(cfg.get("language", "zh"), POLISH_PROMPT["zh"])
-    pairs = corrections_load()
+    pairs = [p for p in corrections_load()
+             if p.get("status", "active") == "active" and len(p["wrong"]) >= 2]
     if pairs:
-        vocab = "；".join(f"{p['wrong']}→{p['right']}" for p in pairs[:30])
+        pairs = sorted(pairs, key=lambda p: -p.get("count", 1))[:20]
+        vocab = "；".join(f"{p['wrong']}→{p['right']}" for p in pairs)
         sys_prompt += ("\n用户纠正过的词表（请按这些写法输出）：" + vocab if cfg.get("language") == "zh"
                        else "\nUser-corrected vocabulary (spell them exactly this way): " + vocab)
     payload = {
@@ -948,20 +951,44 @@ def corrections_save(pairs):
         _log(f"corrections_save failed: {e}")
 
 
-def correction_add(wrong, right):
-    """Store one pair; identical wrong string just bumps its counter."""
+SENSITIVE_RE = re.compile(
+    r"(?i)\b(password|passwd|passcode|token|secret|api[-_ ]?key|cvv|pin)\b"
+    r"|密码|口令|验证码|短信验证"
+    r"|gh[pousr]_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{12,}"
+    r"|\b\d{12,19}\b|\b\d{3}-\d{2}-\d{4}\b")
+
+
+def looks_sensitive(text):
+    """Never learn from things that smell like credentials or card numbers."""
+    return bool(SENSITIVE_RE.search(text or ""))
+
+
+def correction_add(wrong, right, status="candidate"):
+    """Store one pair; a repeat sighting promotes a candidate to active."""
     pairs = corrections_load()
     for p in pairs:
         if p["wrong"] == wrong:
             p["right"] = right
             p["count"] = int(p.get("count", 1)) + 1
             p["last"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            if p["count"] >= 2 and p.get("status") == "candidate":
+                p["status"] = "active"
+            if status == "active":
+                p["status"] = "active"
             break
     else:
-        pairs.append({"wrong": wrong, "right": right, "count": 1,
-                      "last": time.strftime("%Y-%m-%d %H:%M:%S")})
+        pairs.append({"wrong": wrong, "right": right, "count": 1, "status": status,
+                      "hits": 0, "last": time.strftime("%Y-%m-%d %H:%M:%S")})
     corrections_save(pairs)
     return pairs
+
+
+def correction_set_status(wrong, status):
+    pairs = corrections_load()
+    for p in pairs:
+        if p["wrong"] == wrong:
+            p["status"] = status
+    corrections_save(pairs)
 
 
 def correction_remove(wrong):
@@ -972,22 +999,53 @@ def apply_corrections(text):
     """Longest-first replacement so overlapping wrongs don't fight."""
     if not text:
         return text
-    pairs = sorted(corrections_load(), key=lambda p: -len(p["wrong"]))
+    pairs = [p for p in corrections_load()
+             if p.get("status", "active") == "active" and len(p["wrong"]) >= 2]
+    pairs.sort(key=lambda p: -len(p["wrong"]))
     out = text
+    used = []
     for p in pairs:
         if p["wrong"] in out:
             out = out.replace(p["wrong"], p["right"])
+            used.append(p["wrong"])
+    if used:                                  # count hits so the UI can show value
+        allp = corrections_load()
+        for p in allp:
+            if p["wrong"] in used:
+                p["hits"] = int(p.get("hits", 0)) + 1
+        corrections_save(allp)
     return out
 
 
 def learn_from_correction(orig, edited):
-    """Diff the pasted text against the user's fixed version -> word pairs."""
+    """Diff the pasted text against the user's fixed version -> word pairs.
+
+    Guards (a copy of something unrelated must never teach us anything):
+      * whole-string similarity >= 0.6 and length within 30%;
+      * credentials / card numbers are refused outright;
+      * a tiny high-confidence edit goes live at once, anything vaguer is only
+        a candidate until it is seen a second time.
+    """
     import difflib
     if not orig or not edited or orig == edited:
         return []
-    sm = difflib.SequenceMatcher(None, orig, edited)
-    if sm.ratio() < 0.5:          # not the same sentence: ignore
+    if looks_sensitive(edited) or looks_sensitive(orig):
+        _log("learn: refused, text looks sensitive")
         return []
+    if not (0.7 <= len(edited) / max(1, len(orig)) <= 1.3):
+        _log("learn: refused, lengths too different")
+        return []
+    sm = difflib.SequenceMatcher(None, orig, edited)
+    ratio = sm.ratio()
+    if ratio < 0.6:               # not the same sentence: ignore
+        _log(f"learn: refused, similarity {ratio:.2f}")
+        return []
+    # Confidence comes from the size of the edit, not from string similarity:
+    # a 2-char fix in a short sentence still has a low ratio but is a certain
+    # correction. Scattered rewrites over many spots stay candidates.
+    changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes()
+                  if tag == "replace")
+    confident = changed <= max(2, int(0.2 * len(orig)))
     def cjk(ch):
         return bool(ch) and bool(re.match(r"[\u4e00-\u9fff]", ch))
 
@@ -1019,8 +1077,9 @@ def learn_from_correction(orig, edited):
             continue
         if not strip(a) or not strip(b):
             continue
-        correction_add(a, b)
-        got.append((a, b))
+        status = "active" if (confident and len(a) >= 2) else "candidate"
+        correction_add(a, b, status=status)
+        got.append((a, b, status))
     return got
 
 
@@ -1058,9 +1117,16 @@ def learnwatch(cfg):
         pairs = learn_from_correction(base, cur)
         if pairs:
             _log(f"learnwatch: learned {pairs}")
-            msg = "；".join(f"{a} → {b}" for a, b in pairs[:3])
-            _notify(("已记住修改：" + msg) if cfg.get("language") == "zh"
-                    else ("Learned: " + msg))
+            live = [(a, b) for a, b, st_ in pairs if st_ == "active"]
+            pend = [(a, b) for a, b, st_ in pairs if st_ != "active"]
+            parts = []
+            if live:
+                parts.append("已生效：" + "；".join(f"{a}→{b}" for a, b in live[:3]))
+            if pend:
+                parts.append("待确认：" + "；".join(f"{a}→{b}" for a, b in pend[:3]))
+            msg = "  ".join(parts) or "已记下"
+            _notify(("记住修改 " + msg) if cfg.get("language") == "zh"
+                    else ("Learned " + msg))
             return 0
         _log(f"learnwatch: clipboard changed but too different ({len(cur)} chars)")
     return 0
@@ -1081,7 +1147,7 @@ def cmd_learn(cfg, quiet=False):
         return 1
     pairs = learn_from_correction(base, cur)
     if not quiet:
-        print("学到：" + "；".join(f"{a} → {b}" for a, b in pairs) if pairs
+        print("学到：" + "；".join(f"{a}→{b}({st_})" for a, b, st_ in pairs) if pairs
               else "没找到词级差异")
     return 0 if pairs else 1
 
@@ -2597,10 +2663,13 @@ def build_settings_page(cfg, win, nb):
             vocab_box.add(row_)
         for p_ in pairs[-40:][::-1]:
             row_ = Gtk.ListBoxRow()
-            lbl = Gtk.Label(label=f"{p_['wrong']} → {p_['right']}  ×{p_.get('count', 1)}")
+            st_ = "生效" if p_.get("status", "active") == "active" else "待确认"
+            lbl = Gtk.Label(
+                label=f"[{st_}] {p_['wrong']} → {p_['right']}  ×{p_.get('count', 1)}  命中{p_.get('hits', 0)}")
             lbl.set_xalign(0)
             row_.add(lbl)
             row_.wrong = p_["wrong"]
+            row_.status = p_.get("status", "active")
             vocab_box.add(row_)
         vocab_box.show_all()
     vocab_reload()
@@ -2619,11 +2688,23 @@ def build_settings_page(cfg, win, nb):
         vocab_reload()
         msg.set_text(T("s_vocab_cleared"))
 
+    def vocab_toggle(*_):
+        row_ = vocab_box.get_selected_row()
+        wrong = getattr(row_, "wrong", None) if row_ else None
+        if not wrong:
+            return
+        cur = getattr(row_, "status", "active")
+        correction_set_status(wrong, "candidate" if cur == "active" else "active")
+        vocab_reload()
+
     vocab_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    vtg = Gtk.Button(label=T("s_vocab_toggle"))
     vdel = Gtk.Button(label=T("s_vocab_del"))
     vclr = Gtk.Button(label=T("s_vocab_clear"))
+    vtg.connect("clicked", vocab_toggle)
     vdel.connect("clicked", vocab_del)
     vclr.connect("clicked", vocab_clear)
+    vocab_btns.pack_start(vtg, False, False, 0)
     vocab_btns.pack_start(vdel, False, False, 0)
     vocab_btns.pack_start(vclr, False, False, 0)
     grid.attach(vocab_btns, 1, r[0], 1, 1)

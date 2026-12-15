@@ -12,7 +12,7 @@ the local [VoCoType](https://www.nextscene.cn/) offline ASR engine.
 - **Live feedback you can trust** — floating card with timer, mic level meter, and streaming live subtitles while you speak; after you stop it shows *transcribing → polishing 3/6 → typed 214 chars / noise ignored / failed*, so "I talked for a minute and nothing happened" can't sneak up on you.
 - **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …) to remove filler words and fix punctuation. Long dictations are split into sentence chunks and polished in parallel; a failed chunk falls back to raw text, never lost.
 - **Nothing is lost** — the transcript is written to history *before* the paste, so a paste failure can't swallow your words; the text also stays on the clipboard afterwards for a manual Ctrl+V.
-- **Learns your words** — fix a word after the paste, select-all and copy: the wrong→right pair is stored in a personal vocabulary (manageable in settings), applied to every future transcript, and handed to the polish model as your glossary.
+- **Learns your words, safely** — fix a word after the paste and copy it again: the wrong→right pair is learned. Tiny single-spot fixes go live at once; scattered rewrites stay candidates until they recur. Passwords/tokens/card numbers are never learned, single-character rules are never auto-applied, and every entry can be enabled, disabled, or deleted in settings (with a hit counter showing what it actually fixed).
 - **History, newest first** — the latest dictation sits on top. `Polish` re-runs your LLM on the selected entry (display only, the stored text is untouched) and `Copy` puts it on the clipboard.
 - **One window** — history + settings in a single tabbed window.
 
