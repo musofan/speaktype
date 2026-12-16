@@ -13,6 +13,7 @@ the local [VoCoType](https://www.nextscene.cn/) offline ASR engine.
 - **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …) to remove filler words and fix punctuation. Long dictations are split into sentence chunks and polished in parallel; a failed chunk falls back to raw text, never lost.
 - **Nothing is lost** — the transcript is written to history *before* the paste, so a paste failure can't swallow your words; the text also stays on the clipboard afterwards for a manual Ctrl+V.
 - **Learns your words, safely** — fix a word after the paste and copy it again: the wrong→right pair is learned. Tiny single-spot fixes go live at once; scattered rewrites stay candidates until they recur. Passwords/tokens/card numbers are never learned, single-character rules are never auto-applied, and every entry can be enabled, disabled, or deleted in settings (with a hit counter showing what it actually fixed).
+- **Original audio kept** — every dictation keeps its raw WAV (last 300 by default). Each history row has a small audio icon that downloads the clip to your Downloads folder; the detail pane has an Audio button too. Can be turned off in settings.
 - **History, newest first** — the latest dictation sits on top. `Polish` re-runs your LLM on the selected entry (display only, the stored text is untouched) and `Copy` puts it on the clipboard.
 - **One window** — history + settings in a single tabbed window.
 

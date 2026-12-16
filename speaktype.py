@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -49,6 +50,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, APP, "settings.json")
 HIST_DIR = os.path.join(DATA_DIR, APP)
 HIST_FILE = os.path.join(HIST_DIR, "history.tsv")
 CORR_FILE = os.path.join(CONFIG_DIR, APP, "corrections.json")
+AUDIO_DIR = os.path.join(HIST_DIR, "audio")
 DELETED_FILE = os.path.join(HIST_DIR, "deleted.tsv")   # tombstones, so sync won't resurrect
 SYNC_STATE = os.path.join(HIST_DIR, "sync.json")
 LAST_FILE = os.path.join(HIST_DIR, "last.txt")
@@ -125,6 +127,10 @@ DEFAULT_CONFIG = {
         "socket": "/run/user/1000/vocotype-fcitx5.sock",
         "sample_rate": 16000,
         "device": "",                        # "" = PipeWire default; e.g. "plughw:0,0" pins an ALSA card
+    },
+    "history": {
+        "keep_audio": True,                # keep the original wav next to each entry
+        "max_audio": 300,                  # how many clips to retain
     },
     "learn": {
         "enabled": True,                   # learn your manual fixes from the clipboard
@@ -256,6 +262,11 @@ _STR = {
     "v_polished":    {"zh": "已润色（{n} 字）", "en": "Polished ({n} chars)"},
     "v_polish_fail": {"zh": "润色失败：{msg}", "en": "Polish failed: {msg}"},
     "v_copied_short": {"zh": "已复制 {n} 字", "en": "Copied {n} chars"},
+    "v_audio":       {"zh": "原录音", "en": "Audio"},
+    "v_audio_tip":   {"zh": "下载这次的原录音（WAV）", "en": "Download the original recording (WAV)"},
+    "v_audio_saved": {"zh": "原录音已保存到 {path}", "en": "Saved to {path}"},
+    "v_audio_missing": {"zh": "这条没有原录音（开启保留后才会有）", "en": "No audio stored for this entry"},
+    "v_audio_fail":  {"zh": "保存失败：{msg}", "en": "Save failed: {msg}"},
     "v_tab":         {"zh": "历史", "en": "History"},
     "s_tab":         {"zh": "设置", "en": "Settings"},
     "m_title":       {"zh": "SpeakType 语音输入", "en": "SpeakType voice input"},
@@ -306,6 +317,9 @@ _STR = {
     "s_saved":       {"zh": "已保存。快捷键需点「应用快捷键」生效。", "en": "Saved. Click 'Apply hotkeys' to register shortcuts."},
     "s_asr":         {"zh": "语音引擎（VoCoType socket）", "en": "ASR engine (VoCoType socket)"},
     "s_mic":         {"zh": "麦克风输入设备", "en": "Mic input device"},
+    "s_keep_audio":  {"zh": "保留原录音", "en": "Keep original audio"},
+    "s_keep_audio_hint": {"zh": "在历史里点音频图标即可下载；最多保留 300 条",
+                          "en": "Click the audio icon in history to download; keeps the last 300"},
     "s_vocab":       {"zh": "用词纠正（自动学习）", "en": "Word corrections (auto-learned)"},
     "s_vocab_hint":  {"zh": "改完文字后全选复制一下，我就会记住 错词 → 对词",
                       "en": "Edit the pasted text, select-all and copy: I learn wrong -> right"},
@@ -1196,14 +1210,64 @@ def type_text(text, cfg):
 # History
 # ----------------------------------------------------------------------------
 def history_append(text):
+    """Append one entry and return its timestamp (also used for the audio file)."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         os.makedirs(HIST_DIR, exist_ok=True)
         with open(HIST_FILE, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{text}\n")
+            f.write(f"{ts}\t{text}\n")
         with open(LAST_FILE, "w", encoding="utf-8") as f:
             f.write(text)
     except Exception as e:
         _log(f"history append failed: {e}")
+    return ts
+
+
+def audio_path(ts):
+    """Where the original clip for a history entry lives."""
+    return os.path.join(AUDIO_DIR, ts.replace(" ", "_").replace(":", "-") + ".wav")
+
+
+def save_audio(ts, cfg):
+    """Keep the raw recording alongside its history entry."""
+    if not os.path.exists(WAV_FILE):
+        return None
+    try:
+        os.makedirs(AUDIO_DIR, exist_ok=True)
+        dst = audio_path(ts)
+        shutil.copyfile(WAV_FILE, dst)
+        keep = int((cfg.get("history") or {}).get("max_audio", 300))
+        files = sorted((os.path.join(AUDIO_DIR, f) for f in os.listdir(AUDIO_DIR)),
+                       key=os.path.getmtime, reverse=True)
+        for f in files[keep:]:
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+        return dst
+    except Exception as e:
+        _log(f"save_audio failed: {e}")
+        return None
+
+
+def download_audio(ts):
+    """Copy a stored clip into the user's Downloads folder; returns the path."""
+    src = audio_path(ts)
+    if not os.path.exists(src):
+        return None
+    dest_dir = ""
+    try:
+        dest_dir = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True,
+                                  text=True, timeout=5).stdout.strip()
+    except Exception:
+        pass
+    if not dest_dir or not os.path.isdir(dest_dir):
+        dest_dir = _home("Downloads")
+    os.makedirs(dest_dir, exist_ok=True)
+    name = "speaktype-" + ts.replace(" ", "-").replace(":", "") + ".wav"
+    dst = os.path.join(dest_dir, name)
+    shutil.copyfile(src, dst)
+    return dst
 
 
 def history_entries(limit=500):
@@ -1779,6 +1843,9 @@ def viewer_css(cfg):
     headerbar, .hdr {{ background: #e8e8ec; color: #111111; }}
     .title {{ font-size: {f(19)}pt; font-weight: bold; color: #111111; }}
     .hint  {{ font-size: {f(11)}pt; color: #666666; }}
+    button.audiobtn {{ padding: 0 5px; min-width: 0; min-height: 0;
+                       border: none; background: transparent; opacity: 0.7; }}
+    button.audiobtn:hover {{ opacity: 1; background: #eef3ff; border-radius: 4px; }}
     list {{ background: #f7f7fa; }}
     list row {{ padding: 6px 10px; }}
     list row label {{ font-size: {f(14)}pt; color: #111111; }}
@@ -2025,8 +2092,12 @@ def build_history_page(cfg, win, nb):
     polish_btn.get_style_context().add_class("rec")
     copy_btn = Gtk.Button(label=T("v_copy"))
     copy_btn.get_style_context().add_class("rec")
+    audio_btn = Gtk.Button(label=T("v_audio"))
+    audio_btn.get_style_context().add_class("rec")
+    audio_btn.set_tooltip_text(T("v_audio_tip"))
     bar.pack_end(copy_btn, False, False, 0)
     bar.pack_end(polish_btn, False, False, 0)
+    bar.pack_end(audio_btn, False, False, 0)
     right.pack_start(bar, False, False, 0)
     right.pack_start(sw_r, True, True, 0)
     paned.pack2(right, True, False)
@@ -2038,6 +2109,18 @@ def build_history_page(cfg, win, nb):
     delbtn = Gtk.Button(label=T("v_delete")); delbtn.get_style_context().add_class("delbtn")
     bot.pack_end(delbtn, False, False, 0)
     page.pack_start(bot, False, False, 0)
+
+    def on_download(_btn, ts):
+        try:
+            dst = download_audio(ts)
+        except Exception as e:
+            status.set_text(T("v_audio_fail", msg=f"{type(e).__name__}: {e}"[:60]))
+            return
+        if dst:
+            status.set_text(T("v_audio_saved", path=dst))
+            _notify(("原录音已保存：" if cfg.get("language") == "zh" else "Saved: ") + dst)
+        else:
+            status.set_text(T("v_audio_missing"))
 
     entries = list(reversed(history_entries()))   # newest first
     rows = []
@@ -2053,9 +2136,20 @@ def build_history_page(cfg, win, nb):
         for i, (ts, text) in enumerate(entries):
             one = " ".join(text.split())
             row = Gtk.ListBoxRow()
+            box_ = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             lbl = Gtk.Label(label=f"{ts[5:16]}   {one[:34]}{'..' if len(one) > 34 else ''}")
             lbl.set_xalign(0); lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            row.add(lbl); row.idx = i; lst.add(row); rows.append(row)
+            box_.pack_start(lbl, True, True, 0)
+            if os.path.exists(audio_path(ts)):
+                ab = Gtk.Button()
+                ab.set_relief(Gtk.ReliefStyle.NONE)
+                ab.get_style_context().add_class("audiobtn")
+                ab.set_tooltip_text(T("v_audio_tip"))
+                icon = Gtk.Image.new_from_icon_name("audio-x-generic", Gtk.IconSize.BUTTON)
+                ab.add(icon)
+                ab.connect("clicked", on_download, ts)
+                box_.pack_end(ab, False, False, 0)
+            row.add(box_); row.idx = i; lst.add(row); rows.append(row)
         win.show_all()
         if entries:
             lst.select_row(rows[min(reselect, len(rows) - 1)])
@@ -2071,6 +2165,7 @@ def build_history_page(cfg, win, nb):
         meta.set_text(f"[{ts}]  共{len(text)}字")
         view.get_buffer().set_text(text)
         polish_btn.set_sensitive(bool(text.strip()))
+        audio_btn.set_sensitive(os.path.exists(audio_path(ts)))
 
     def current_text():
         buf = view.get_buffer()
@@ -2093,6 +2188,10 @@ def build_history_page(cfg, win, nb):
         # entries is newest-first for display; write the file back chronologically
         history_rewrite(list(reversed(entries)))
         history_tombstone(ts)      # so a later sync won't bring it back
+        try:
+            os.remove(audio_path(ts))
+        except Exception:
+            pass
         reload_rows(); view.get_buffer().set_text(""); meta.set_text("")
         status.set_text(T("v_deleted", ts=ts, n=len(entries)))
         if rows and entries:
@@ -2149,6 +2248,12 @@ def build_history_page(cfg, win, nb):
     delbtn.connect("clicked", on_del)
     copy_btn.connect("clicked", on_copy)
     polish_btn.connect("clicked", on_polish)
+
+    def on_audio_click(*_):
+        i = sel_idx()
+        if i is not None:
+            on_download(audio_btn, entries[i][0])
+    audio_btn.connect("clicked", on_audio_click)
     _HIST_RELOAD.append(reload_rows)
     reload_rows()
     if rows and entries:
@@ -2392,6 +2497,10 @@ def build_settings_page(cfg, win, nb):
     lang_combo.append("en", "English")
     lang_combo.set_active_id(cfg.get("language", "zh"))
     row(T("s_lang"), lang_combo)
+
+    # ---------------- Keep original audio ----------------
+    keep_on = sw_toggle(bool((cfg.get("history") or {}).get("keep_audio", True)))
+    row(T("s_keep_audio"), keep_on, T("s_keep_audio_hint"))
 
     # ---------------- Hotkeys (press to record) ----------------
     sect(T("s_hotkeys"))
@@ -2766,6 +2875,9 @@ def build_settings_page(cfg, win, nb):
             new["llm"]["api_key"] = typed_key
         new["asr"]["socket"] = sock_e.get_text().strip()
         new["asr"]["device"] = (mic_combo.get_active_id() or "").strip()
+        new.setdefault("history", {})
+        new["history"]["keep_audio"] = keep_on.get_active()
+        new["history"].setdefault("max_audio", 300)
         old_sync = new.get("sync") or {}
         new["sync"] = {
             "enabled": sync_on.get_active(),
@@ -3419,7 +3531,11 @@ def _process(cfg):
         result_write("empty")
         return 0
     # Save to history BEFORE pasting: a paste failure must never lose the text.
-    history_append(final)
+    ts = history_append(final)
+    if (cfg.get("history") or {}).get("keep_audio", True):
+        kept = save_audio(ts, cfg)
+        if kept:
+            print(f"[audio] kept {kept}")
     if os.environ.get("SPEAKTYPE_DRY_RUN") == "1":
         print("[dry-run] not pasted")
     else:
