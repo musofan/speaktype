@@ -10,7 +10,7 @@ the local [VoCoType](https://www.nextscene.cn/) offline ASR engine.
 - **Dictate anywhere** — the window holding *real* keyboard focus at record start is captured with `XGetInputFocus` (not the stale `_NET_ACTIVE_WINDOW`), given focus back at paste time, and then pasted with the right key: Ctrl+V normally, Ctrl+Shift+V in terminals (WM_CLASS read via Xlib).
 - **Stop or scrap it** — the same hotkey finishes and transcribes; **Esc while recording cancels** — the clip is thrown away with no ASR, no polish, no paste and no history entry (a passive X11 grab, so it never steals focus). A stop can never bounce back into a new recording: toggles are serialized with a lock, a stray repeat inside the cooldown is dropped, and nothing can start while the previous clip is still being transcribed.
 - **Live feedback you can trust** — floating card with timer, mic level meter, and streaming live subtitles while you speak; after you stop it shows *transcribing → polishing 3/6 → typed 214 chars / noise ignored / failed*, so "I talked for a minute and nothing happened" can't sneak up on you.
-- **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …) to remove filler words and fix punctuation. Long dictations are split into sentence chunks and polished in parallel; a failed chunk falls back to raw text, never lost.
+- **AI polish, BYOK** — plug any OpenAI-compatible endpoint (DeepSeek, Groq, SiliconFlow, Ollama, …). Three levels of tidying (fillers, punctuation, homophones, paragraphing) behind a faithfulness guard: an edit that turns your dictation into a summary, invents text, or talks back is discarded and the cleaned transcript is used. Even with the LLM off, local cleaning removes fillers, stutter and duplicated clauses.
 - **Nothing is lost** — the transcript is written to history *before* the paste, so a paste failure can't swallow your words; the text also stays on the clipboard afterwards for a manual Ctrl+V.
 - **Learns your words, safely** — fix a word after the paste and copy it again: the wrong→right pair is learned. Tiny single-spot fixes go live at once; scattered rewrites stay candidates until they recur. Passwords/tokens/card numbers are never learned, single-character rules are never auto-applied, and every entry can be enabled, disabled, or deleted in settings (with a hit counter showing what it actually fixed).
 - **Original audio kept** — every dictation keeps its raw WAV (last 300 by default). Each history row has a small audio icon that downloads the clip to your Downloads folder; the detail pane has an Audio button too. Can be turned off in settings.
@@ -67,6 +67,26 @@ export SPEAKTYPE_API_KEY=sk-…      # preferred; never written to disk
 Keys live in `~/.config/speaktype/settings.json` (never committed) or in the
 environment. `Test LLM connection` in the settings tab round-trips a real
 request so you know it works before dictating.
+
+### Polish strategy: tidy, never rewrite
+
+Three levels in settings — light (fillers, repetition, punctuation only),
+standard (plus sentence/paragraph breaks and obvious homophone fixes) and deep
+(plus topic paragraphs for long dictation, reusing the speaker's own sentences).
+
+Every level runs behind a **faithfulness guard**: a reply that is 45% shorter
+than the transcript (i.e. a summary), 60% longer, contains assistant chatter
+("Here is…", "希望对你有帮助"), or introduces more than 25% characters the
+speaker never said is thrown away and the locally cleaned text is used. It will
+never hand you a summary of your own dictation.
+
+Local cleaning runs with the LLM switched off too: fillers, stutter, duplicated
+clauses and punctuation. Real words (看看/谢谢/刚刚) are protected.
+
+Optional **key points** appends 3–5 bullets — taken only from the text — for
+dictations over 400 characters. Tunables under `settings.json → llm`:
+`polish_level`, `gist`, `single_shot_chars` (≤900 chars go in one request so
+cross-sentence structure survives), `chunk_chars`, `timeout`.
 
 ## Single file, no dependencies
 
