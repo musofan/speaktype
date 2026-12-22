@@ -88,6 +88,12 @@ dictations over 400 characters. Tunables under `settings.json → llm`:
 `polish_level`, `gist`, `single_shot_chars` (≤900 chars go in one request so
 cross-sentence structure survives), `chunk_chars`, `timeout`.
 
+**Model choice.** Thinking models (Gemini-style) spend tokens on internal
+reasoning, so keep `max_tokens` generous — with a small budget they return an
+empty body. The client detects that (`finish_reason=length`, no content), retries
+with a doubled budget, then splits the text in half, and only then falls back to
+the locally cleaned transcript. `retry` and `timeout` are configurable.
+
 ## Single file, no dependencies
 
 Everything — ASR client, LLM polish, paste engine, overlay, history, settings,

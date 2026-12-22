@@ -125,7 +125,8 @@ DEFAULT_CONFIG = {
         "gist": False,                     # append a "-- 要点" block for long input
         "single_shot_chars": 900,         # below this the whole text goes in one call
         "chunk_chars": 450,
-        "timeout": 120,
+        "timeout": 60,
+        "retry": 2,                        # gateway hiccups: try twice before falling back
         "workers": 6,
     },
     "asr": {
@@ -941,6 +942,22 @@ def polish_gist(cfg, body):
     return head + "\n" + "\n".join(l.rstrip() for l in lines)
 
 
+def tidy_spacing(text):
+    """Remove the stray spaces models like to put between Chinese characters.
+
+    Spaces around Latin words are kept ("用 Gemini 来做"); only CJK-to-CJK and
+    punctuation-to-CJK gaps collapse.
+    """
+    if not text:
+        return text
+    t = text
+    t = re.sub(r"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])", "", t)
+    t = re.sub(r"(?<=[，。、；：！？])\s+(?=[\u4e00-\u9fa5“「（])", "", t)
+    t = re.sub(r"(?<=[\u4e00-\u9fa5])\s+(?=[，。、；：！？])", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return t.strip()
+
+
 def polish_guard(orig, out):
     """Reject a polish that invented, dropped or reframed the content.
 
@@ -985,7 +1002,9 @@ def _chat_url(cfg):
     return base + "/chat/completions"
 
 
-def llm_polish_one(cfg, text):
+def _polish_request(cfg, text, max_tokens=None):
+    """One chat request. Raises PolishTruncated when the model spent its whole
+    budget thinking and returned nothing usable (Gemini-style thinking models)."""
     import urllib.request
     sys_prompt = polish_system_prompt(cfg, len(text))
     pairs = [p for p in corrections_load()
@@ -1002,7 +1021,7 @@ def llm_polish_one(cfg, text):
             {"role": "user", "content": text},
         ],
         "temperature": cfg["llm"].get("temperature", 0),
-        "max_tokens": cfg["llm"].get("max_tokens", 8192),
+        "max_tokens": int(max_tokens or cfg["llm"].get("max_tokens", 8192)),
         "stream": False,
     }
     req = urllib.request.Request(
@@ -1010,7 +1029,43 @@ def llm_polish_one(cfg, text):
         headers={"Content-Type": "application/json",
                  "Authorization": "Bearer " + _llm_key(cfg)})
     r = json.loads(urllib.request.urlopen(req, timeout=cfg["llm"].get("timeout", 60)).read())
-    return r["choices"][0]["message"].get("content", "").strip()
+    ch = r["choices"][0]
+    msg = ch["message"]
+    body = (msg.get("content") or "").strip()
+    if not body:
+        reason = ch.get("finish_reason")
+        thought = len(msg.get("reasoning_content") or "")
+        raise PolishTruncated(f"empty body (finish={reason}, reasoning={thought})")
+    return body
+
+
+class PolishTruncated(RuntimeError):
+    """The model produced no text (usually all tokens went to thinking)."""
+
+
+def llm_polish_one(cfg, text, tries=None):
+    """Polish one chunk, retrying flaky gateways before giving up."""
+    tries = int(tries or cfg["llm"].get("retry", 2))
+    last = None
+    for attempt in range(max(1, tries)):
+        try:
+            return _polish_request(cfg, text)
+        except PolishTruncated as e:
+            # give thinking models a bigger budget on the retry
+            last = e
+            bigger = int(int(cfg["llm"].get("max_tokens", 8192)) * (attempt + 2))
+            if attempt + 1 < tries:
+                _log(f"polish: {e}; retrying with max_tokens={bigger}")
+                try:
+                    return _polish_request(cfg, text, max_tokens=bigger)
+                except Exception as e2:
+                    last = e2
+        except Exception as e:
+            last = e
+            if attempt + 1 < tries:
+                _log(f"polish: {type(e).__name__}: {e}; retry {attempt + 1}")
+                time.sleep(1.5 * (attempt + 1))
+    raise last if last else RuntimeError("polish failed")
 
 
 def split_chunks(text, limit):
@@ -1057,16 +1112,25 @@ def polish(cfg, text, progress_cb=None):
     if not cleaned:
         return cleaned
 
-    single = int(llm.get("single_shot_chars", 1200))
+    single = int(llm.get("single_shot_chars", 900))
     if len(cleaned) <= single:
+        out = None
         try:
             out = llm_polish_one(cfg, cleaned)
         except Exception as e:
-            _log(f"polish: single-shot failed: {type(e).__name__}: {e}")
-            return cleaned
+            _log(f"polish: single-shot failed ({type(e).__name__}: {e}), splitting")
+            halves = split_chunks(cleaned, max(120, len(cleaned) // 2))
+            if len(halves) > 1:
+                try:
+                    parts = [llm_polish_one(cfg, h) for h in halves]
+                    out = "".join(parts)
+                except Exception as e2:
+                    _log(f"polish: split retry failed ({type(e2).__name__}: {e2})")
         if progress_cb:
             progress_cb(1, 1)
-        body = polish_guard(cleaned, out) or cleaned
+        if not out:
+            return cleaned
+        body = tidy_spacing(polish_guard(cleaned, out) or cleaned)
         return body + _maybe_gist(cfg, body, cleaned)
 
     # long dictation: keep chunks coherent-sized, polish in parallel, guard each
@@ -1089,7 +1153,7 @@ def polish(cfg, text, progress_cb=None):
             ex.submit(work, i, ch)
         ex.shutdown(wait=True)
     joined = "".join(r or "" for r in results).strip()
-    body = polish_guard(cleaned, joined) or cleaned
+    body = tidy_spacing(polish_guard(cleaned, joined) or cleaned)
     return body + _maybe_gist(cfg, body, cleaned)
 
 
