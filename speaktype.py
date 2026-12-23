@@ -1137,7 +1137,7 @@ def _polish_hedged(cfg, text, fallback_model, with_gist):
                     last = e
         raise last if last else RuntimeError("polish timed out")
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        ex.shutdown(wait=False)
 
 
 def split_chunks(text, limit):
@@ -1193,8 +1193,9 @@ def polish(cfg, text, progress_cb=None):
         out = None
         try:
             out = llm_polish_one(cfg, cleaned, with_gist=want_gist)
-        except Exception as e:
-            _log(f"polish: single-shot failed ({type(e).__name__}: {e}), splitting")
+        except PolishTruncated as e:
+            # the model burned its budget on thinking — halving the text helps
+            _log(f"polish: single-shot truncated ({e}), splitting")
             halves = split_chunks(cleaned, max(120, len(cleaned) // 2))
             if len(halves) > 1:
                 try:
@@ -1202,6 +1203,10 @@ def polish(cfg, text, progress_cb=None):
                     out = "".join(parts)
                 except Exception as e2:
                     _log(f"polish: split retry failed ({type(e2).__name__}: {e2})")
+        except Exception as e:
+            # a timeout means the gateway is sick: retrying halves doubles the
+            # wait and still returns nothing. Keep the cleaned text instead.
+            _log(f"polish: single-shot failed ({type(e).__name__}: {e}), keeping cleaned text")
         if progress_cb:
             progress_cb(1, 1)
         if not out:
@@ -3921,17 +3926,6 @@ def escwait(cfg):
     return 0
 
 
-def _clip_set(text):
-    try:
-        p = subprocess.Popen([_bin("xclip"), "-selection", "clipboard", "-i"],
-                             stdin=subprocess.PIPE, env=_xenv())
-        p.communicate(text.encode("utf-8"), timeout=5)
-        return True
-    except Exception as e:
-        _log(f"clip set failed: {e}")
-        return False
-
-
 def _spawn_bg_polish(cfg, raw, cleaned, ts):
     """Detached child that finishes polish after dictation already pasted.
 
@@ -3994,7 +3988,7 @@ def cmd_bg_polish(cfg, ctx_path):
     try:
         cur = clip_read().decode("utf-8", "replace").strip()
         if cur and cur == cleaned.strip():
-            if _clip_set(out):
+            if clip_write(out.encode()):
                 with open(PASTED_FILE, "w", encoding="utf-8") as f:
                     f.write(out)
                 upgraded = True
