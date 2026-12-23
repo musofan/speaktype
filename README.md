@@ -94,6 +94,19 @@ empty body. The client detects that (`finish_reason=length`, no content), retrie
 with a doubled budget, then splits the text in half, and only then falls back to
 the locally cleaned transcript. `retry` and `timeout` are configurable.
 
+**Low-latency polish (why dictation never hangs).** Polish never blocks the paste:
+
+- `polish_deadline_ms` (default 12000): paste the locally cleaned text once the
+  deadline passes, polished or not;
+- `hedge_ms` (default 3000) + `fallback_model`: if the primary model stays
+  silent past the grace period, a fast model is raced in parallel and the first
+  answer wins — a stalled gateway never slows dictation down;
+- when the deadline fires first, a detached `bg-polish` child finishes the job,
+  rewrites the history entry, and puts the polished text on the clipboard if (and
+  only if) the clipboard still holds the cleaned version — your active window is
+  never touched;
+- `min_chars` (default 12): tiny utterances skip the LLM entirely.
+
 ## Single file, no dependencies
 
 Everything — ASR client, LLM polish, paste engine, overlay, history, settings,
