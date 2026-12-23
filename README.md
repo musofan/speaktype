@@ -98,9 +98,12 @@ the locally cleaned transcript. `retry` and `timeout` are configurable.
 
 - `polish_deadline_ms` (default 12000): paste the locally cleaned text once the
   deadline passes, polished or not;
-- `hedge_ms` (default 3000) + `fallback_model`: if the primary model stays
-  silent past the grace period, a fast model is raced in parallel and the first
-  answer wins — a stalled gateway never slows dictation down;
+- `hedge_ms` (default 3000) + `fallback_model` (default `deepseek-flash`): if the
+  primary model stays silent past the grace period, a fast model is raced in
+  parallel and the first answer wins — a stalled gateway never slows dictation
+  down. `deepseek-flash` is the measured choice: ~7s on a 227-char sample with
+  full polish (RTL8153 correction + structure + gist), where
+  sensenova-6.8-flash timed out at 30s on the same text;
 - when the deadline fires first, a detached `bg-polish` child finishes the job,
   rewrites the history entry, and puts the polished text on the clipboard if (and
   only if) the clipboard still holds the cleaned version — your active window is

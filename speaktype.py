@@ -127,7 +127,7 @@ DEFAULT_CONFIG = {
         "chunk_chars": 450,
         "timeout": 30,                      # per-attempt; over this we switch models
         "retry": 1,                        # one retry, then the fallback model
-        "fallback_model": "sensenova-6.8-flash",   # fast model if the primary stalls
+        "fallback_model": "deepseek-flash",     # fast model if the primary stalls
         "hedge_ms": 8000,                    # race the fallback after this many ms
         "polish_deadline_ms": 9000,         # wait this long for polish before pasting
         "workers": 6,
@@ -1107,34 +1107,44 @@ def _polish_hedged(cfg, text, fallback_model, with_gist):
 
     The primary gets `hedge_ms` alone. If it has not answered by then, the
     fallback is fired in parallel and the first usable answer wins — a stall on
-    the primary costs the grace period, not the whole timeout.
+    the primary costs the grace period, not the whole timeout. A primary that
+    fails fast (error, not silence) hands over to the fallback immediately, and
+    a fallback that fails (e.g. HTTP 429) does not abandon a still-running
+    primary — we keep waiting for whichever one succeeds until the deadline.
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     grace = int(cfg["llm"].get("hedge_ms", 8000)) / 1000.0
     deadline = time.time() + float(cfg["llm"].get("timeout", 30)) + grace
     ex = ThreadPoolExecutor(max_workers=2)
+    started_fb = False
+    last = None
+
+    def fire_fallback(pending, why):
+        nonlocal started_fb
+        if not started_fb:
+            _log(f"polish: {why}, racing {fallback_model}")
+            pending.add(ex.submit(_polish_once, cfg, text, fallback_model, with_gist))
+            started_fb = True
+
     try:
         primary = cfg["llm"]["model"]
-        futures = {ex.submit(_polish_once, cfg, text, primary, with_gist)}
-        done, pending = wait(futures, timeout=grace, return_when=FIRST_COMPLETED)
-        if not done:
-            _log(f"polish: {primary} silent for {grace:.0f}s, racing {fallback_model}")
-            futures.add(ex.submit(_polish_once, cfg, text, fallback_model, with_gist))
-            done, pending = wait(futures, timeout=max(1.0, deadline - time.time()),
+        pending = {ex.submit(_polish_once, cfg, text, primary, with_gist)}
+        t_grace = time.time() + grace
+        while pending and time.time() < deadline:
+            now = time.time()
+            if not started_fb and now < t_grace:
+                wait_for = t_grace - now
+            else:
+                fire_fallback(pending, f"{primary} silent for {grace:.0f}s")
+                wait_for = deadline - now
+            done, pending = wait(pending, timeout=max(0.05, wait_for),
                                  return_when=FIRST_COMPLETED)
-        last = None
-        # prefer a successful answer from whichever finished
-        for f in done:
-            try:
-                return f.result()
-            except Exception as e:
-                last = e
-        if not done:
-            for f in futures:
+            for f in done:
                 try:
-                    return f.result(timeout=max(1.0, deadline - time.time()))
+                    return f.result()
                 except Exception as e:
                     last = e
+                    fire_fallback(pending, f"{primary} failed ({type(e).__name__}: {e})")
         raise last if last else RuntimeError("polish timed out")
     finally:
         ex.shutdown(wait=False)
