@@ -156,3 +156,5 @@ python3 speaktype.py --help
 
 MIT — see [LICENSE](LICENSE). Not affiliated with Typeless or VoCoType;
 VoCoType is a product of NeXT-Scene.
+
+For the change history and lessons learned, see [CHANGELOG.md](CHANGELOG.md).
