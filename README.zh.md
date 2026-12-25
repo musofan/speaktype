@@ -34,6 +34,7 @@ git clone https://github.com/musofan/speaktype.git
 cd speaktype
 python3 speaktype.py install      # 安装 wrapper + GNOME 快捷键
 python3 speaktype.py test -s 4    # 录 4 秒 → 转写 → 打印，健康检查
+python3 speaktype.py micdiag      # 录 4 秒 → 报麦克风电平与状态（不转写）
 ```
 
 默认快捷键（设置页可改，改完点「应用快捷键」）：
@@ -102,7 +103,7 @@ export SPEAKTYPE_API_KEY=sk-…      # 推荐：不落盘
 
 ```bash
 python3 speaktype.py --help
-# record | stop | overlay | history | settings | install | test | version
+# record | stop | overlay | history | settings | install | test | micdiag | version
 ```
 
 ## 配置

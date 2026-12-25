@@ -2,7 +2,61 @@
 
 All notable changes are documented here, newest first.
 
-## [Unreleased] — slow-dictation fix series
+## [Unreleased] — mic-health diagnostics
+
+### 2026-12-25 — "未检测到声音 未粘贴" 排查与完善
+
+**症状（Symptom）**：F9 听写经常提示「没检测到声音，未粘贴」，且此前一直能用。
+
+**根因（Root cause）**：不是软件回归——拒音守卫（`_reject_silence`）自词汇版
+（`0c7ef07`）起就没改过，它在正确拦截一段确实接近静音的录音。真正的问题是
+**麦克风信号塌了**：本机那支 USB 麦（`292b:f115`，单声道）在 12-25 18:40 起从
+健康的峰值 13k–32k / voiced 46–80% 掉到峰值 400–1600 / voiced <1%（−37 dBFS 地板噪声）。
+软件侧已全开：ALSA Capture `8191 [100%] [on]`、PipeWire source `vol 1.00` 未静音。
+12-25 18:42 该设备被拔插重枚举也未能恢复。内置 ALC897 双声道信号强（peak 32767）
+但 front/rear 麦克风孔 `available: no`（没插麦），采到的是开路噪声/直流漂移，
+**不能**当兜底输入。
+
+**改了什么（What changed）**：
+
+1. 新增 `mic_health(wav)`：把被拒的片段分类为 `ok / dead / weak / noise`
+   （dead=输入近零，weak=有信号但低于峰值阈值，noise=过峰值但几乎无 voiced 帧，
+   即 AB13X 类 USB 麦的底噪死态）。
+2. `_process` 的 SilentAudio 分支按分类给出**可操作**的提示：
+   dead→「麦克风可能被静音或未接」；noise→「换麦克风或检查硬件」；
+   weak→「靠近麦克风说话或调高输入增益」。
+3. 新增 `micdiag` 子命令：录 N 秒 → 报电平（peak/rms/voiced）+ 健康分类 +
+   列出全部 ALSA 采集设备 + 当前配置设备 + 建议。让「麦是不是死了」一目了然，
+   不用再猜。
+4. **顺手修一个真缺陷**：`polish_gist` 用了未定义的 `model`（`7c48f07` 引入），
+   长文本分块路径下 `_maybe_gist` 会 `NameError` 并丢弃要点（日志
+   `gist failed: NameError: name 'model' is not defined`）。已改为读配置，
+   且要点请求走 `fallback_model`（小请求、延迟敏感，不该用会卡的思考模型）。
+
+**验证（Verification）**：`mic_health` 对真实片段分类正确（12-24 健康→ok、
+12-25 被拒→noise、current rec→noise）；`micdiag -s 3` 本机实测输出
+`health: noise (peak=676 rms=23 voiced=0.671%)` 并列出 3 个采集设备；
+`polish_gist` mock 验证 NameError 已修、发送模型 = `deepseek-flash`（fallback）；
+`py_compile` 通过。
+
+**经验教训（Lessons）**：
+
+- **「未检测到声音」优先怀疑硬件，不要先改软件**：拒音守卫是防御性的，它在
+  正确工作。先看电平（`micdiag` / `test`），峰值从几千掉到几百就是麦克风/线材/
+  接口问题，不是代码。
+- **USB 麦会「死态」**：某些低成本 USB 麦（AB13X 类）会周期性进入只给
+  −37 dBFS 底噪的死态，拔插或换口偶尔能救回，但不可靠。备一支正常麦克风。
+- **内置声卡不是天然兜底**：板上声卡的麦克风孔 `available: no` 表示没插麦，
+  采到的只是开路噪声（zcr≈0 的直流漂移）。要用它当输入，得先插麦再开 profile。
+- **小请求别用会卡的思考模型**：要点/摘要这种几百 token 的调用，延迟敏感，
+  应该走快模型（`fallback_model`），而不是主模型（思考模型可能烧光预算或
+  在网关上被排队）。
+- **防御性守卫也会掩盖上游故障**：把「拒音分类」做出来，用户才不会在
+  硬件坏了时反复撞同一堵墙。
+
+---
+
+## Released
 
 ### 2026-12-23 — "识别转写用时非常长" 排查与修复
 
@@ -55,10 +109,10 @@ All notable changes are documented here, newest first.
 - **超时/重试预算**：`timeout` 从 60→30、`retry` 2→1。重试叠加是慢的放大器，
   尤其在网关故障时“重试”等于把超时乘几倍。
 
----
+### 已发布提交（Released commits）
 
-## Released
-
+- `001e0e3` docs: CHANGELOG with the slow-dictation root cause and lessons
+- `aa210b6` Polish: robust hedge + deepseek-flash fallback
 - `7c48f07` Polish: survive flaky gateways and thinking-model token budgets
   （`PolishTruncated` 检测、空正文加倍预算、`tidy_spacing`、max_tokens 预算）
 - `893a30a` Polish: faithful editing strategy with a hallucination guard

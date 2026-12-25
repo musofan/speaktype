@@ -671,6 +671,41 @@ def _reject_silence(wav):
         raise SilentAudio(f"peak={int(peak)} rms={int(rms)} voiced={voiced:.3%}")
 
 
+def mic_health(wav):
+    """Classify a clip so the user gets an actionable message.
+
+    Returns (kind, detail) where kind is one of:
+      'ok'       — signal clears the speech thresholds (nothing to fix)
+      'dead'     — no signal at all (peak ~0): the source is muted / unplugged
+      'weak'     — some signal but below the peak threshold: quiet mic,
+                   wrong gain, or a mic far from the mouth
+      'noise'    — clears the peak bar but almost no voiced frames: floor
+                   noise, not speech (the AB13X USB-mic failure mode)
+    `detail` carries the measured numbers for the log/notification.
+    """
+    try:
+        lvl = _wav_levels(wav)
+    except Exception:
+        return "unknown", ""
+    if lvl is None:
+        return "unknown", ""
+    peak, rms, voiced = lvl
+    detail = f"peak={int(peak)} rms={int(rms)} voiced={voiced:.3%}"
+    if peak < 60:
+        return "dead", detail
+    # A flat, non-zero signal (rms ≈ peak) is DC drift, not sound: the input is
+    # open/unplugged and the ADC is sitting on an offset. Speech has rms well
+    # below its peak (crest factor), so this only fires on dead inputs. Checked
+    # before 'ok' so a loud-but-flat (clipped/DC) signal is never taken as voice.
+    if peak and rms / peak > 0.85:
+        return "dead", detail
+    if peak >= SILENCE_PEAK and voiced >= SILENCE_VOICED:
+        return "ok", detail
+    if peak < SILENCE_PEAK:
+        return "weak", detail
+    return "noise", detail
+
+
 def transcribe_file(cfg, wav):
     """Send the finished wav to the engine, return raw text."""
     # REJECT SILENCE FIRST.  This is the root fix: a dead mic or empty PipeWire
@@ -923,6 +958,10 @@ def polish_gist(cfg, body):
     """A separate, tiny request so long (chunked) text gets one clean block."""
     import urllib.request
     lang = "en" if cfg.get("language") == "en" else "zh"
+    # The gist is a tiny, latency-sensitive request; the primary may be a
+    # thinking model that stalls on shared gateways, so prefer the fast
+    # fallback when one is configured.
+    model = (cfg["llm"].get("fallback_model") or "").strip() or cfg["llm"].get("model", "")
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": GIST_PROMPT[lang]},
@@ -4047,9 +4086,19 @@ def _process(cfg):
         # No real signal in the clip — do NOT paste anything. Tell the user why.
         _log(f"silent clip rejected: {e.detail}")
         print(f"[silent] rejected: {e.detail}", file=sys.stderr)
+        kind, _detail = mic_health(WAV_FILE)
+        _log(f"mic health: {kind}")
         result_write("silent")
-        _notify("没检测到声音输入，未粘贴" if cfg["language"] == "zh"
-                else "No audio detected — nothing pasted")
+        zh = cfg["language"] == "zh"
+        if kind == "dead":
+            _notify("没检测到声音（输入几乎为零）— 麦克风可能被静音或未接"
+                    if zh else "No audio (input near zero) — mic muted or unplugged")
+        elif kind == "noise":
+            _notify("没检测到声音（只有底噪，没有语音）— 换麦克风或检查硬件"
+                    if zh else "No speech, only floor noise — check/replace the mic")
+        else:
+            _notify("没检测到声音（信号太弱）— 靠近麦克风说话或调高输入增益"
+                    if zh else "Audio too weak — speak closer or raise input gain")
         return 0
     except Exception as e:
         result_write("error", 0)
@@ -4122,6 +4171,44 @@ def _process(cfg):
 # ----------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------
+def cmd_micdiag(cfg, seconds=4):
+    """Record N seconds, report levels, classify mic health, list devices."""
+    print(f"recording {seconds}s… speak now", flush=True)
+    rec_log = open(RECORDER_LOG, "a")
+    p = subprocess.Popen(_recorder_cmd(cfg), stdout=rec_log, stderr=rec_log)
+    time.sleep(seconds)
+    p.send_signal(2)
+    _wait_pid_gone(p.pid)
+    if not _publish_wav():
+        print("FAIL: recorder produced an invalid WAV header")
+        return 1
+    lvl = _wav_levels(WAV_FILE)
+    if not lvl:
+        print("FAIL: could not read the captured WAV")
+        return 1
+    peak, rms, voiced = lvl
+    print(f"levels: peak={int(peak)} rms={int(rms)} voiced={voiced:.2%}")
+    kind, detail = mic_health(WAV_FILE)
+    print(f"health: {kind}  ({detail})")
+    print("capture devices:")
+    devs = list_capture_devices()
+    if not devs:
+        print("  (none found via arecord -l)")
+    for label, dev in devs:
+        print(f"  {dev}  —  {label}")
+    cur = (cfg["asr"].get("device") or "").strip()
+    print(f"configured device: {cur or '<PipeWire default>'}")
+    if kind == "noise":
+        print("suggestion: only floor noise, no speech — check/replace the mic")
+    elif kind == "dead":
+        print("suggestion: input near zero — mic muted or unplugged")
+    elif kind == "weak":
+        print("suggestion: signal too weak — speak closer or raise input gain")
+    else:
+        print("suggestion: mic looks OK; if rejection persists, check the engine")
+    return 0
+
+
 def cmd_test(cfg, seconds):
     """Record N seconds then transcribe (no paste) — health check."""
     print(f"recording {seconds}s… speak now")
@@ -4174,6 +4261,8 @@ def main(argv=None):
     p_inst.add_argument("--quiet", action="store_true")
     p_test = sub.add_parser("test", help="record N seconds and transcribe")
     p_test.add_argument("-s", "--seconds", type=int, default=4)
+    p_diag = sub.add_parser("micdiag", help="record N seconds and diagnose the mic")
+    p_diag.add_argument("-s", "--seconds", type=int, default=4)
     sub.add_parser("sync", help="push/pull history via your private GitHub gist")
     p_login = sub.add_parser("login", help="sign in with a GitHub token (gist scope)")
     p_login.add_argument("token", nargs="?", default="", help="token, or omit to use `gh auth token`")
@@ -4211,6 +4300,8 @@ def main(argv=None):
         return 0
     if args.cmd == "test":
         return cmd_test(cfg, args.seconds)
+    if args.cmd == "micdiag":
+        return cmd_micdiag(cfg, args.seconds)
     if args.cmd == "sync":
         return sync_now(quiet=getattr(args, "quiet", False))[0]
     if args.cmd == "login":

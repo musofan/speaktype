@@ -37,6 +37,7 @@ git clone https://github.com/musofan/speaktype.git
 cd speaktype
 python3 speaktype.py install     # installs wrappers + GNOME hotkeys
 python3 speaktype.py test -s 4   # record 4s, transcribe, print — health check
+python3 speaktype.py micdiag    # record 4s, report mic levels + health, no ASR
 ```
 
 Default hotkeys (change them in the settings tab, then *Apply hotkeys*):
@@ -118,7 +119,7 @@ surface (PyGObject/tkinter are imported lazily per window):
 
 ```bash
 python3 speaktype.py --help
-# record | overlay | history | settings | install | test | version
+# record | overlay | history | settings | install | test | micdiag | version
 ```
 
 ## Configuration
