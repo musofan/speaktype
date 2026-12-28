@@ -2,6 +2,35 @@
 
 All notable changes are documented here, newest first.
 
+## [Unreleased] — Gemini speech-to-text
+
+### 2026-12-28 — Google AI Studio ASR + polish
+
+**背景**：VoCoType 本地 FunASR 是离线引擎，但用户想用 Gemini 做识别（音质好、
+支持 93 种语言），并希望在一条链路上完成转写+润色。
+
+**改动**：
+
+1. 新增 `gemini` 配置段（`enabled`、`api_key`、`model`、`proxy`、`timeout`），
+   默认 `enabled: false` — 不影响现有用户。
+2. `_gemini_transcribe(cfg, wav)`：通过 Google AI Studio `generateContent`
+   REST 端点发送 base64 WAV，一次调用完成转写。自动走 Clash 代理
+   （`127.0.0.1:7897`），`[NO_SPEECH]` 视为有效空结果。
+3. `_gemini_polish(cfg, text, with_gist)`：同一 key + 代理做润色，
+   带词表（用户纠正过的 `wrong→right` 对）和保真护栏。
+4. `transcribe_file` 先尝试 Gemini，失败/未配置/无 key 时自动回落到本地
+   FunASR socket。`polish` 的单次请求路径同样优先 Gemini，失败走现有
+   gateway fallback（`_polish_hedged`）。
+5. 代理自动检测：`_proxy_opener()` 默认指向 Clash 混合口（`127.0.0.1:7897`），
+   用户可通过 `gemini.proxy` 覆盖。
+
+**验证**：8 项 mock 测试全过（disabled→None、no-key→None、success→文本、
+NO_SPEECH→empty、HTTP 429→fallback、polish success、transcribe fallback、
+transcribe gemini-primary）。`py_compile` 通过。
+
+**待办**：用户需提供 Google AI Studio API key（`aistudio.google.com/apikey`），
+设 `gemini.enabled: true` 后生效。
+
 ## [Unreleased] — mic-health diagnostics
 
 ### 2026-12-25 — "未检测到声音 未粘贴" 排查与完善

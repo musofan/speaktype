@@ -55,6 +55,30 @@ key is exactly how a stop turns into a fresh recording.
 > Esc is grabbed only while a recording is in progress; the grab is released the
 > moment it ends, so Esc behaves normally in every other app.
 
+## Speech recognition
+
+Two engines, automatic fallback:
+
+1. **Google AI Studio** (`gemini-helium` or any Audio-modality model) — the
+   primary ASR when configured. One `generateContent` call carries both the
+   audio and a faithful-transcription prompt, so transcription + polish happen
+   in a single round-trip. The request goes through your local Clash proxy
+   (`http://127.0.0.1:7897`) by default; override with `gemini.proxy`.
+2. **VoCoType** (local FunASR, unix socket) — the fallback. Used when Gemini
+   is disabled, has no API key, or errors (network down, rate-limited, bad
+   key). Everything continues to work offline.
+
+Set it up:
+
+```bash
+export GEMINI_API_KEY=AIza…      # never written to disk
+python3 speaktype.py test -s 4    # should log "gemini: N chars in X.Xs"
+```
+
+or put the key in `~/.config/speaktype/settings.json` under `gemini.api_key`.
+
+Tunables under `settings.json → gemini`: `model`, `proxy`, `timeout`.
+
 ## BYOK: your own LLM for polishing
 
 Settings → **AI polish (BYOK)**. Pick a preset (DeepSeek, OpenAI, Groq,

@@ -50,6 +50,28 @@ python3 speaktype.py micdiag      # 录 4 秒 → 报麦克风电平与状态（
 
 > Esc 只在录音期间被抓取，录音一结束就释放，其他软件里的 Esc 完全不受影响。
 
+## 语音识别
+
+双引擎，自动降级：
+
+1. **Google AI Studio**（`gemini-helium` 或任何带 Audio 模态的模型）——配置后
+   为主引擎。一次 `generateContent` 调用同时携带音频和转写提示词，转写+润色
+   一步到位。请求默认走本机 Clash 代理（`http://127.0.0.1:7897`），可在
+   `gemini.proxy` 覆盖。
+2. **VoCoType**（本地 FunASR，Unix socket）——降级引擎。Gemini 未启用、
+   无 API key、或出错（网络不通、限流、key 无效）时自动切换。离线可用。
+
+配置方法：
+
+```bash
+export GEMINI_API_KEY=AIza…       # 不落盘
+python3 speaktype.py test -s 4     # 日志应显示 "gemini: N chars in X.Xs"
+```
+
+或写入 `~/.config/speaktype/settings.json` 的 `gemini.api_key`。
+
+`settings.json → gemini` 可调：`model`、`proxy`、`timeout`。
+
 ## BYOK：用自己的 LLM 润色
 
 设置页 → **AI 润色（BYOK）**：选一个预设（DeepSeek、OpenAI、Groq、硅基流动、

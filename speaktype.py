@@ -137,6 +137,13 @@ DEFAULT_CONFIG = {
         "sample_rate": 16000,
         "device": "",                        # "" = PipeWire default; e.g. "plughw:0,0" pins an ALSA card
     },
+    "gemini": {                              # Google AI Studio — speech-to-text
+        "enabled": False,                    # set True + api_key to use Gemini ASR
+        "api_key": "",                       # prefer env GEMINI_API_KEY
+        "model": "gemini-helium",            # any Gemini model with Audio modality
+        "proxy": "",                         # "" = auto-detect Clash; e.g. "http://127.0.0.1:7897"
+        "timeout": 30,
+    },
     "history": {
         "keep_audio": True,                # keep the original wav next to each entry
         "max_audio": 300,                  # how many clips to retain
@@ -706,8 +713,94 @@ def mic_health(wav):
     return "noise", detail
 
 
+def _proxy_opener(proxy=""):
+    """Build a urllib opener that respects a proxy string; auto-detect Clash."""
+    import urllib.request
+    if not proxy:
+        # Clash Verge Rev default mixed port
+        proxy = "http://127.0.0.1:7897"
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+
+
+def _gemini_key(cfg):
+    return (os.environ.get("GEMINI_API_KEY")
+            or (cfg.get("gemini") or {}).get("api_key", ""))
+
+
+def _gemini_transcribe(cfg, wav):
+    """Send the wav to Google AI Studio for speech-to-text.
+
+    Uses the generateContent REST endpoint with the audio inlined as base64.
+    Falls back to the local FunASR socket when Gemini is disabled, has no key,
+    or errors out (network down, rate-limited, bad key).
+    """
+    import urllib.request, urllib.error
+    gm = cfg.get("gemini") or {}
+    if not gm.get("enabled"):
+        return None  # not configured → local fallback
+    key = _gemini_key(cfg)
+    if not key:
+        _log("gemini: no api key, falling back to local ASR")
+        return None
+
+    with open(wav, "rb") as f:
+        audio_b64 = base64.b64encode(f.read()).decode()
+    if len(audio_b64) > 20 * 1024 * 1024:
+        _log("gemini: wav too large for inline audio, falling back to local ASR")
+        return None
+
+    model = gm.get("model", "gemini-helium")
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:generateContent?key={key}")
+    prompt = ("Transcribe the following audio recording to plain text. "
+              "Preserve the speaker's words faithfully. "
+              "If there is no speech, output [NO_SPEECH]. "
+              "Do not add commentary, timestamps, or speaker labels unless asked.")
+    payload = json.dumps({
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
+            ]
+        }],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 8192},
+    }).encode()
+
+    opener = _proxy_opener(gm.get("proxy", ""))
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json"})
+    timeout = int(gm.get("timeout", 30))
+    t0 = time.time()
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            resp = json.loads(r.read())
+        text = ""
+        for cand in resp.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if part.get("text"):
+                    text += part["text"]
+        text = text.strip()
+        if not text or text == "[NO_SPEECH]":
+            _log(f"gemini: empty/no-speech ({time.time()-t0:.1f}s)")
+            return ""  # valid empty result
+        _log(f"gemini: {len(text)} chars in {time.time()-t0:.1f}s")
+        return text
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:200]
+        _log(f"gemini: HTTP {e.code} ({time.time()-t0:.1f}s) — {body}")
+        return None  # fall back to local
+    except Exception as e:
+        _log(f"gemini: {type(e).__name__}: {e} ({time.time()-t0:.1f}s)")
+        return None  # fall back to local
+
+
 def transcribe_file(cfg, wav):
-    """Send the finished wav to the engine, return raw text."""
+    """Send the finished wav to the engine, return raw text.
+
+    Primary: Gemini speech-to-text (if configured). Fallback: local FunASR.
+    """
     # REJECT SILENCE FIRST.  This is the root fix: a dead mic or empty PipeWire
     # source produces an all-zero WAV that passes the header check; without
     # this guard it reaches Paraformer and comes back as '啦啦啦'/'啊啊啊'.
@@ -715,6 +808,13 @@ def transcribe_file(cfg, wav):
     # Normalize level before ASR: clipped or near-silent audio triggers hallucinations.
     agc_path = wav + ".agc.wav"
     feed = _agc_wav(wav, agc_path)
+
+    # Try Gemini first
+    gemini_text = _gemini_transcribe(cfg, feed)
+    if gemini_text is not None:
+        return gemini_text
+
+    # Local fallback
     r = _sock_call(cfg, {"type": "transcribe", "audio_path": feed,
                          "session_id": "speaktype"}, timeout=120)
     return (r.get("raw_text") or "").strip()
@@ -1092,6 +1192,69 @@ class PolishTruncated(RuntimeError):
     """The model produced no text (usually all tokens went to thinking)."""
 
 
+def _gemini_polish(cfg, text, with_gist=False):
+    """Polish text via Google AI Studio (same key + proxy as transcription).
+
+    Returns the polished text, or None when Gemini is not configured or errors.
+    """
+    import urllib.request, urllib.error
+    gm = cfg.get("gemini") or {}
+    if not gm.get("enabled"):
+        return None
+    key = _gemini_key(cfg)
+    if not key:
+        return None
+
+    model = gm.get("model", "gemini-helium")
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:generateContent?key={key}")
+    sys_prompt = polish_system_prompt(cfg, len(text), with_gist=with_gist)
+    pairs = [p for p in corrections_load()
+             if p.get("status", "active") == "active" and len(p["wrong"]) >= 2]
+    if pairs:
+        pairs = sorted(pairs, key=lambda p: -p.get("count", 1))[:20]
+        vocab = "；".join(f"{p['wrong']}→{p['right']}" for p in pairs)
+        sys_prompt += ("\n用户纠正过的词表（请按这些写法输出）：" + vocab
+                       if cfg.get("language") == "zh"
+                       else "\nUser-corrected vocabulary (spell them exactly this way): " + vocab)
+
+    payload = json.dumps({
+        "contents": [{
+            "parts": [
+                {"text": sys_prompt + "\n\n" + text},
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": int(cfg["llm"].get("max_tokens", 8192)),
+        },
+    }).encode()
+
+    opener = _proxy_opener(gm.get("proxy", ""))
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json"})
+    timeout = int(gm.get("timeout", 30))
+    t0 = time.time()
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            resp = json.loads(r.read())
+        out = ""
+        for cand in resp.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                if part.get("text"):
+                    out += part["text"]
+        out = out.strip()
+        if not out:
+            _log(f"gemini-polish: empty ({time.time()-t0:.1f}s)")
+            return None
+        _log(f"gemini-polish: {len(out)} chars in {time.time()-t0:.1f}s")
+        return out
+    except Exception as e:
+        _log(f"gemini-polish: {type(e).__name__}: {e} ({time.time()-t0:.1f}s)")
+        return None
+
+
 def llm_polish_one(cfg, text, tries=None, with_gist=False):
     """Polish one chunk, retrying flaky gateways before giving up.
 
@@ -1240,22 +1403,27 @@ def polish(cfg, text, progress_cb=None):
     single = int(llm.get("single_shot_chars", 900))
     if len(cleaned) <= single:
         out = None
-        try:
-            out = llm_polish_one(cfg, cleaned, with_gist=want_gist)
-        except PolishTruncated as e:
-            # the model burned its budget on thinking — halving the text helps
-            _log(f"polish: single-shot truncated ({e}), splitting")
-            halves = split_chunks(cleaned, max(120, len(cleaned) // 2))
-            if len(halves) > 1:
-                try:
-                    parts = [llm_polish_one(cfg, h, with_gist=want_gist) for h in halves]
-                    out = "".join(parts)
-                except Exception as e2:
-                    _log(f"polish: split retry failed ({type(e2).__name__}: {e2})")
-        except Exception as e:
-            # a timeout means the gateway is sick: retrying halves doubles the
-            # wait and still returns nothing. Keep the cleaned text instead.
-            _log(f"polish: single-shot failed ({type(e).__name__}: {e}), keeping cleaned text")
+        # Gemini direct: same key + proxy as ASR
+        gm_out = _gemini_polish(cfg, cleaned, with_gist=want_gist)
+        if gm_out:
+            out = gm_out
+        else:
+            try:
+                out = llm_polish_one(cfg, cleaned, with_gist=want_gist)
+            except PolishTruncated as e:
+                # the model burned its budget on thinking — halving the text helps
+                _log(f"polish: single-shot truncated ({e}), splitting")
+                halves = split_chunks(cleaned, max(120, len(cleaned) // 2))
+                if len(halves) > 1:
+                    try:
+                        parts = [llm_polish_one(cfg, h, with_gist=want_gist) for h in halves]
+                        out = "".join(parts)
+                    except Exception as e2:
+                        _log(f"polish: split retry failed ({type(e2).__name__}: {e2})")
+            except Exception as e:
+                # a timeout means the gateway is sick: retrying halves doubles the
+                # wait and still returns nothing. Keep the cleaned text instead.
+                _log(f"polish: single-shot failed ({type(e).__name__}: {e}), keeping cleaned text")
         if progress_cb:
             progress_cb(1, 1)
         if not out:
